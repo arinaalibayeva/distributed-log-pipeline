@@ -163,13 +163,22 @@ class Partition:
         if offset > self.commit_index:
             self.commit_index = offset
 
-    def truncate_to_commit(self):
-        """Drop every line after the commit index and return how many were dropped.
+    def drop_stale_tail(self, end, epoch):
+        """Drop the lines from offset `end` on that a leader before `epoch` wrote.
 
-        An old leader calls this when it rejoins: lines it stored but never
-        committed were never acknowledged, so the new leader's log replaces them.
+        A follower calls this once it matches the whole log of the leader of
+        `epoch`, which was `end` entries long. That leader only ever holds
+        lines from earlier epochs below the length its log had when it took
+        over, so earlier-epoch lines past `end` are leftovers of an abandoned
+        history (say, from when this broker led) that can never be committed.
+        Lines from `epoch` itself are kept: the leader may have written them
+        after sending its message. Committed lines are never dropped.
+        Returns how many lines were dropped.
         """
-        return self._truncate_from(self.commit_index + 1)
+        for offset in range(max(end, self.commit_index + 1), len(self.entries)):
+            if self.entries[offset]["epoch"] < epoch:
+                return self._truncate_from(offset)
+        return 0
 
     def _matches(self, offset, msg_id, epoch):
         """Return True if the entry at `offset` is the one described."""

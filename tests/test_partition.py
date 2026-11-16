@@ -126,30 +126,33 @@ def test_epoch_never_moves_backwards():
     assert p.epoch == 3
 
 
-def test_truncate_drops_uncommitted_lines():
+def test_stale_tail_from_earlier_epochs_is_dropped():
     p = Partition("login")
     for n in range(5):
-        p.append(make_line(n))
+        p.append(make_line(n), epoch=1)
     p.commit(1)
-    assert p.truncate_to_commit() == 3
-    assert [e["offset"] for e in p.read_uncommitted()] == [0, 1]
+    assert p.drop_stale_tail(3, epoch=2) == 2
+    assert [e["offset"] for e in p.read_uncommitted()] == [0, 1, 2]
 
 
-def test_truncated_msg_id_can_be_stored_again():
+def test_stale_tail_keeps_lines_of_the_current_epoch_and_committed_ones():
     p = Partition("login")
-    p.append(make_line(0))
-    p.append(make_line(1))
-    p.commit(0)
-    p.truncate_to_commit()
-    assert p.append(make_line(1)) == 1
+    p.append(make_line(0), epoch=1)
+    p.append(make_line(1), epoch=2)  # the leader wrote this after sending its message
+    assert p.drop_stale_tail(1, epoch=2) == 0
+    p.commit(1)
+    assert p.drop_stale_tail(0, epoch=3) == 0
     assert len(p) == 2
 
 
-def test_truncate_with_nothing_committed_empties_the_log():
+def test_dropped_msg_id_can_be_stored_again():
     p = Partition("login")
-    p.append(make_line(0))
-    assert p.truncate_to_commit() == 1
-    assert len(p) == 0
+    p.append(make_line(0), epoch=1)
+    p.append(make_line(1), epoch=1)
+    p.commit(0)
+    p.drop_stale_tail(1, epoch=2)
+    assert p.append(make_line(1), epoch=2) == 1
+    assert len(p) == 2
 
 
 def test_commit_index_is_second_highest_length_of_three():

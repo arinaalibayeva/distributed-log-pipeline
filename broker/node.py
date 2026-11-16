@@ -18,7 +18,10 @@ their logs. The new leader keeps whichever log is most up to date (newest
 last epoch, then longest) and marks its uncommitted lines with its own epoch
 before serving: every committed line is on a majority, so one of the brokers
 in the takeover has it. A leader steps down when it learns of a newer epoch
-or can't reach a majority, and drops the lines it never committed.
+or can't reach a majority. It keeps the lines it never saw committed: some
+it inherited when it took over may have been committed, and acknowledged,
+by the leader before it, so it may be one of the few brokers that still
+hold them. The next leader's log replaces whichever of them it doesn't have.
 """
 
 import time
@@ -109,7 +112,7 @@ class BrokerNode:
         It carries up to `batch` entries the follower is missing (none when
         it is up to date, which makes it a heartbeat), the msg_id and epoch
         of the entry just before them so the follower can check its log
-        matches, and the leader's commit index and epoch.
+        matches, and the leader's commit index, epoch, and log length.
         """
         partition = self.partitions[name]
         start = min(self.follower_lengths[name][follower], len(partition))
@@ -122,6 +125,7 @@ class BrokerNode:
             "prev_epoch": prev["epoch"] if prev else None,
             "entries": partition.read_uncommitted(start)[:batch],
             "commit_index": partition.commit_index,
+            "length": len(partition),
         }
 
     def record_reply(self, name, follower, message, accepted, length, now=None):
@@ -169,7 +173,7 @@ class BrokerNode:
         return False
 
     def replicate(self, name, leader, epoch, start, entries, leader_commit,
-                  prev_msg_id=None, prev_epoch=None, now=None):
+                  prev_msg_id=None, prev_epoch=None, now=None, leader_length=None):
         """Store entries the leader sent and follow its commit index.
 
         Returns (accepted, length). When accepted, `length` is this copy's
@@ -180,6 +184,10 @@ class BrokerNode:
         always match the leader's). The commit index only follows the leader
         up to the end of an accepted message, since only that much is known
         to match.
+
+        Once a message brings this copy up to the end of the leader's log
+        (`leader_length`, when the message was sent), lines past that end
+        written by earlier leaders are dropped (see Partition.drop_stale_tail).
 
         Messages from an older epoch raise StaleEpochError. A newer epoch
         means another broker has taken over: this broker follows it,
@@ -206,6 +214,10 @@ class BrokerNode:
                 return False, len(partition)
             return False, partition.commit_index + 1
         partition.follow_commit(leader_commit, verified_end=start + len(entries) - 1)
+        if leader_length is not None and start + len(entries) >= leader_length:
+            # This copy now matches the leader's whole log: lines past its end
+            # left by earlier leaders can never be committed, so drop them.
+            partition.drop_stale_tail(leader_length, epoch)
         return True, len(partition)
 
     def rank(self, name):
@@ -325,8 +337,9 @@ class BrokerNode:
     def step_down(self, name, now=None, epoch=None):
         """Stop leading `name`, and move to `epoch` if a newer one is known.
 
-        The lines this broker never committed were never acknowledged, so
-        they are dropped; the next leader's log replaces them.
+        The lines this broker never saw committed stay (see the module
+        docstring): they are not readable, and the next leader's log
+        replaces whichever of them it doesn't have.
         """
         if epoch is not None:
             self.note_epoch(name, epoch)
@@ -336,7 +349,6 @@ class BrokerNode:
             self.leaders[name] = None
             del self.follower_lengths[name]
             del self.last_contact[name]
-            self.partitions[name].truncate_to_commit()
         self.last_heard[name] = _now(now)
 
     def lost_majority(self, name, now=None):

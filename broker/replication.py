@@ -67,9 +67,8 @@ class Replicator:
         """Wait until line `msg_id`, stored at `offset` of `name`, is committed.
 
         Returns False if `timeout` passes first, or if this broker stops
-        leading meanwhile: it then drops its uncommitted lines, and a new
-        leader may commit a different line at that offset, so it can't
-        vouch for this one.
+        leading meanwhile: a new leader may then commit a different line at
+        that offset, so it can't vouch for this one.
         """
         node = self.node
         partition = node.partitions[name]

@@ -50,12 +50,15 @@ def test_no_ack_without_a_majority(cluster):
     assert cluster.node(1).partitions["login"].commit_index == -1
 
 
-def test_leader_without_a_majority_steps_down_and_drops_unacked_lines(cluster):
+def test_leader_without_a_majority_steps_down_and_never_commits_its_unacked_lines(cluster):
     cluster.stop(2)
     cluster.stop(3)
     cluster.node(1).append("login", make_line(0))
     wait_until(lambda: not cluster.node(1).is_leader("login"), message="broker 1 to step down")
-    assert cluster.entries(1, "login") == []
+    # It keeps the line (it can't tell an unacked line from one an earlier
+    # leader acked), but never as committed, so nobody can read it.
+    assert [e["line"]["msg_id"] for e in cluster.entries(1, "login")] == ["login-0"]
+    assert cluster.node(1).partitions["login"].commit_index == -1
     with pytest.raises(NoLeaderAvailable):
         send(cluster.client(), make_line(1))
 

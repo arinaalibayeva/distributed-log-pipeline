@@ -60,6 +60,7 @@ class ReplicateRequest(BaseModel):
     prev_epoch: int | None = None
     entries: list[Entry]
     commit_index: int = Field(ge=-1)
+    length: int | None = Field(None, ge=0)  # the leader's log length when it sent this
 
 
 class ChaosSettings(BaseModel):
@@ -161,6 +162,7 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
             accepted, length = node.replicate(
                 name, request.leader, request.epoch, request.start, entries,
                 request.commit_index, request.prev_msg_id, request.prev_epoch,
+                leader_length=request.length,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))

@@ -206,7 +206,10 @@ def check_invariants(cluster, partition, leader, acked, brokers=(1, 2, 3)):
 
     Every acknowledged line is stored exactly once on the leader, no copy
     holds a msg_id twice, and every copy agrees with the leader up to its
-    commit index.
+    commit index: the same lines at the same offsets. The epoch an entry is
+    marked with may differ between copies once it is committed (see
+    Partition.replicate): a new leader that hadn't yet heard a line was
+    committed marks it with its own epoch, and only some copies may get that.
     """
     leader_entries = cluster.entries(leader, partition)
     leader_ids = [e["line"]["msg_id"] for e in leader_entries]
@@ -217,7 +220,7 @@ def check_invariants(cluster, partition, leader, acked, brokers=(1, 2, 3)):
         ids = [e["line"]["msg_id"] for e in entries]
         assert len(ids) == len(set(ids)), f"broker {broker_id} holds a msg_id twice"
         committed = cluster.node(broker_id).partitions[partition].commit_index
-        assert entries[:committed + 1] == leader_entries[:committed + 1], (
+        assert lines_of(entries[:committed + 1]) == lines_of(leader_entries[:committed + 1]), (
             f"broker {broker_id} disagrees with the leader below its commit index"
         )
 
@@ -231,3 +234,8 @@ def wait_for_copies(cluster, partition, length, brokers=(1, 2, 3)):
             for b in brokers
         )
     wait_until(caught_up, message=f"{partition} to reach {length} committed entries on {brokers}")
+
+
+def lines_of(entries):
+    """The (offset, line) of each entry: what a committed entry is, whatever epoch it is marked with."""
+    return [(e["offset"], e["line"]) for e in entries]

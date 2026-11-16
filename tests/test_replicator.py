@@ -129,7 +129,9 @@ def test_newer_epoch_from_a_follower_makes_the_leader_step_down(capsys):
     assert run(replicator.send_once("login", 2)) is False
     assert not replicator.node.is_leader("login")
     assert replicator.node.partitions["login"].epoch == 4
-    assert len(replicator.node.partitions["login"]) == 0  # the unacked line is dropped
+    # The unacked line stays, uncommitted, until the next leader's log replaces it.
+    assert len(replicator.node.partitions["login"]) == 1
+    assert replicator.node.partitions["login"].commit_index == -1
     assert "stepped down" in capsys.readouterr().out
 
 

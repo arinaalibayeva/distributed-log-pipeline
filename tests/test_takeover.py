@@ -39,7 +39,7 @@ def deliver(leader, follower, name="login", now=LATER):
     m = leader.message_for(name, follower.id, batch=100)
     accepted, length = follower.replicate(
         name, m["leader"], m["epoch"], m["start"], m["entries"], m["commit_index"],
-        m["prev_msg_id"], m["prev_epoch"], now=now,
+        m["prev_msg_id"], m["prev_epoch"], now=now, leader_length=m["length"],
     )
     leader.record_reply(name, follower.id, m, accepted, length, now=now)
 
@@ -231,15 +231,20 @@ def test_old_leader_cannot_commit_once_a_follower_agreed_to_a_takeover():
     assert nodes[1].partitions["login"].commit_index == -1
 
 
-def test_step_down_drops_uncommitted_lines_and_learns_the_epoch():
+def test_step_down_keeps_uncommitted_lines_until_the_next_leader_replaces_them():
     nodes = cluster()
     for n in range(3):
         nodes[1].append("login", make_line(n))
     nodes[1].record_follower("login", 2, 1)
     nodes[1].step_down("login", now=LATER, epoch=4)
     assert not nodes[1].is_leader("login")
-    assert msg_ids(nodes[1]) == ["login-0"]
+    assert msg_ids(nodes[1]) == ["login-0", "login-1", "login-2"]
+    assert nodes[1].partitions["login"].commit_index == 0
     assert nodes[1].partitions["login"].epoch == 4
+    # The leader of epoch 4 has only line 0: once broker 1 matches its whole
+    # log, the leftover lines 1 and 2 of epoch 0 go.
+    nodes[1].replicate("login", 3, 4, 1, [], 0, "login-0", 0, now=LATER, leader_length=1)
+    assert msg_ids(nodes[1]) == ["login-0"]
     assert nodes[1].next_epoch("login") == 5
     assert "login" not in nodes[1].follower_lengths
 
@@ -272,3 +277,21 @@ def test_lines_from_an_older_epoch_wait_for_one_of_the_current_epoch():
     node.append("login", make_line(1))  # epoch 1
     node.record_follower("login", 2, 2)
     assert node.partitions["login"].commit_index == 1
+
+
+def test_stepping_down_keeps_inherited_lines_another_leader_may_have_acked():
+    # Broker 1 commits lines 0-2 on itself and broker 2 (and acks them), but
+    # is cut off before broker 2 hears they are committed. Broker 2 takes
+    # over with broker 3, can't keep a majority, and steps down. If stepping
+    # down dropped the lines broker 2 never saw committed, broker 3 could
+    # then take over with broker 2 and lose all three acked lines.
+    nodes = cluster()
+    for n in range(3):
+        nodes[1].append("login", make_line(n))
+    deliver(nodes[1], nodes[2], now=1.0)
+    assert nodes[1].partitions["login"].commit_index == 2  # acked to the producer
+    assert nodes[2].partitions["login"].commit_index == -1  # broker 2 doesn't know yet
+    assert take_over(nodes[2], [nodes[3]]) is True
+    nodes[2].step_down("login", now=LATER)
+    assert take_over(nodes[3], [nodes[2]], now=LATER + 10) is True
+    assert msg_ids(nodes[3]) == ["login-0", "login-1", "login-2"]
