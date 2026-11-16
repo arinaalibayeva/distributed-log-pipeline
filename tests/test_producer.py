@@ -62,14 +62,14 @@ def test_lines_buffered_while_the_leader_is_down_reach_the_new_leader(cluster):
 
 def test_lines_stay_buffered_without_a_majority(cluster):
     producer = Producer("login", cluster.client())
-    cluster.stop(2)
-    cluster.stop(3)
+    cluster.cut_off(2)
+    cluster.cut_off(3)
     producer.add([make_line(0), make_line(1)])
     assert producer.flush() is False
     assert producer.acked == 0
     assert len(producer.pending) == 2
 
-    cluster.start(3)
+    cluster.reconnect(3)
     wait_until(producer.flush, message="the producer to flush once a majority is back")
     for b in (1, 3):
         wait_until(lambda: msg_ids(cluster, b, "login") == ["login-0", "login-1"], message=f"broker {b} to have both")

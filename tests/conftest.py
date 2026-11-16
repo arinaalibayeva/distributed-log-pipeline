@@ -56,6 +56,7 @@ class LocalCluster:
         self.options = {"interval": 0.05, "ack_timeout": 0.5, "leader_timeout": 0.3, "stagger": 0.2, **app_options}
         self.broker_at = {int(url.rsplit(":", 1)[1]): b for b, url in self.brokers.items()}
         self.blocked = set()  # (from broker, to broker) pairs whose messages are lost
+        self.cut = set()  # brokers cut off with cut_off()
         self.apps = {}
         self.servers = {}
         self.threads = {}
@@ -68,12 +69,13 @@ class LocalCluster:
                    message="the first leaders to take over")
 
     def start(self, broker_id):
-        """Start a broker with an empty log."""
-        self._launch(broker_id)
+        """Start a stopped broker again with an empty log, rejoining after its crash."""
+        self._launch(broker_id, rejoining=True)
         self._wait_started(broker_id)
 
-    def _launch(self, broker_id):
-        app = create_app(broker_id, brokers=self.brokers, transport=NetworkTransport(self, broker_id), **self.options)
+    def _launch(self, broker_id, rejoining=False):
+        app = create_app(broker_id, brokers=self.brokers, transport=NetworkTransport(self, broker_id),
+                         rejoining=rejoining, **self.options)
         port = int(self.brokers[broker_id].rsplit(":", 1)[1])
         server = uvicorn.Server(uvicorn.Config(
             app, host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=1,
@@ -100,11 +102,18 @@ class LocalCluster:
 
     def cut_off(self, broker_id):
         """Lose every message between `broker_id` and the other brokers."""
+        self.cut.add(broker_id)
         for other in self.brokers:
             if other != broker_id:
                 self.blocked |= {(broker_id, other), (other, broker_id)}
 
+    def reconnect(self, broker_id):
+        """Undo cut_off(broker_id), keeping the other cut-off brokers cut off."""
+        self.cut.discard(broker_id)
+        self.blocked = {(a, b) for a, b in self.blocked if broker_id not in (a, b) or {a, b} & self.cut}
+
     def heal(self):
+        self.cut.clear()
         self.blocked.clear()
 
     def node(self, broker_id):
@@ -201,6 +210,11 @@ def send(client, line):
     return client.call(line["service"], "POST", f"/partitions/{line['service']}/append", json=line)
 
 
+def lines_of(entries):
+    """The (offset, line) of each entry: what a committed entry is, whatever epoch it is marked with."""
+    return [(e["offset"], e["line"]) for e in entries]
+
+
 def check_invariants(cluster, partition, leader, acked, brokers=(1, 2, 3)):
     """Check what the system promises, on the copies of `brokers`.
 
@@ -234,8 +248,3 @@ def wait_for_copies(cluster, partition, length, brokers=(1, 2, 3)):
             for b in brokers
         )
     wait_until(caught_up, message=f"{partition} to reach {length} committed entries on {brokers}")
-
-
-def lines_of(entries):
-    """The (offset, line) of each entry: what a committed entry is, whatever epoch it is marked with."""
-    return [(e["offset"], e["line"]) for e in entries]

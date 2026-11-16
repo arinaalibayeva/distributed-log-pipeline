@@ -52,6 +52,8 @@ def test_dashboard_starts_kills_and_restarts_brokers(processes):
         assert not processes.is_running(2)
         assert client.post("/brokers/2/restart").json() == {"broker": 2, "running": True}
         assert processes.is_running(2)
+        assert processes.processes[2].args[-1] == "--rejoin"  # it lost its log, and must say so
+        assert processes.processes[1].args[-1] != "--rejoin"
         assert client.post("/brokers/9/kill").status_code == 404
     assert not any(processes.is_running(b) for b in (1, 2, 3))
 

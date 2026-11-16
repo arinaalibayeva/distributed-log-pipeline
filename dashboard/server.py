@@ -18,7 +18,7 @@ Endpoints:
     GET  /cluster               everything the page shows: every broker's /state (null if it doesn't
                                 answer), whether its process runs, the producers, recent events
     POST /brokers/{id}/kill     kill a broker's process
-    POST /brokers/{id}/restart  start a broker again (it comes back empty)
+    POST /brokers/{id}/restart  start a broker again (it comes back empty, and rejoins)
     POST /chaos/cut-off/{id}    lose every message between that broker and the others
     POST /chaos/reconnect/{id}  undo cut-off for that broker only
     POST /chaos/drop            lose a share of all messages between brokers: {"rate": 0.3}
@@ -55,6 +55,10 @@ def broker_command(broker_id):
     return [sys.executable, "-m", "broker.server", str(broker_id)]
 
 
+# A broker restarted after a kill has lost its log, and says so (see "Rejoining" in broker/node.py).
+REJOIN_FLAG = "--rejoin"
+
+
 class BrokerProcesses:
     """Starts and kills broker processes, logging each to data/logs/."""
 
@@ -72,15 +76,17 @@ class BrokerProcesses:
         """{broker ID: "running" or "stopped"}."""
         return {b: "running" if self.is_running(b) else "stopped" for b in self.broker_ids}
 
-    def start(self, broker_id):
-        """Start a broker unless it is already running."""
+    def start(self, broker_id, rejoin=False):
+        """Start a broker unless it is already running.
+
+        `rejoin` starts it as a broker coming back after a crash.
+        """
         if self.is_running(broker_id):
             return
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        command = self.command(broker_id) + ([REJOIN_FLAG] if rejoin else [])
         with (self.log_dir / f"broker{broker_id}.log").open("a") as log:
-            self.processes[broker_id] = subprocess.Popen(
-                self.command(broker_id), stdout=log, stderr=subprocess.STDOUT,
-            )
+            self.processes[broker_id] = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
 
     def kill(self, broker_id):
         """Kill a broker at once, without letting it shut down cleanly."""
@@ -281,7 +287,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
     @app.post("/brokers/{broker_id}/restart")
     async def restart(broker_id: int):
         known_broker(broker_id)
-        processes.start(broker_id)
+        processes.start(broker_id, rejoin=True)
         events.add("action", f"restarted broker {broker_id}")
         return {"broker": broker_id, "running": True}
 

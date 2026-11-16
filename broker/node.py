@@ -22,8 +22,25 @@ or can't reach a majority. It keeps the lines it never saw committed: some
 it inherited when it took over may have been committed, and acknowledged,
 by the leader before it, so it may be one of the few brokers that still
 hold them. The next leader's log replaces whichever of them it doesn't have.
+
+Rejoining after a crash. A broker that crashes comes back with an empty log,
+so "every committed line is on a majority" no longer holds for it: a line
+may have been committed on it and one other broker, and now be on that
+other broker only. If it agreed to a takeover by the third broker, the two
+would make a majority without that line, and an acknowledged line would be
+lost. So a rejoining broker neither agrees to takeovers nor tries one for a
+partition until it has caught up with a leader: it accepted a message that
+carried everything the leader had and moved its commit index up to the
+leader's. Each broker process has a random `incarnation`, which followers
+send back in their replies and the leader puts in its next messages. Only a
+message addressed to this incarnation counts, so a message that was sent to
+the broker before it crashed and arrives late can't make a rejoining broker
+think it has caught up. If two brokers lose their copies before either has
+caught up, the partition waits for an operator rather than guess which
+lines it lost, like Kafka with unclean leader election turned off.
 """
 
+import secrets
 import time
 
 from broker import config
@@ -54,15 +71,19 @@ class UnknownPartitionError(Exception):
 
 class BrokerNode:
     def __init__(self, broker_id, broker_ids=tuple(config.BROKERS), partitions=config.PARTITIONS,
-                 preference=config.PREFERENCE, leader_timeout=1.5, stagger=0.5, leaders=None, now=None):
+                 preference=config.PREFERENCE, leader_timeout=1.5, stagger=0.5, leaders=None, now=None,
+                 rejoining=False):
         """Create a broker's state.
 
         A broker starts out leading nothing and knowing no leader: leaders
         are decided by takeover (see the module docstring), so a broker that
         restarts with an empty log can't come back believing it still leads.
         `leaders` maps partitions to a starting leader, for tests.
+        `rejoining` says the broker is coming back after a crash, having lost
+        its log, so it must catch up before taking part in takeovers.
         """
         self.id = broker_id
+        self.incarnation = secrets.token_hex(4)
         self.peers = [b for b in broker_ids if b != broker_id]
         self.majority = (len(self.peers) + 1) // 2 + 1
         self.partitions = {name: Partition(name) for name in partitions}
@@ -87,6 +108,11 @@ class BrokerNode:
         # The highest epoch other brokers have mentioned, so the next
         # takeover attempt asks for one above it.
         self.seen_epochs = {name: 0 for name in partitions}
+        # Whether this broker's copy may count towards a takeover majority
+        # (see "Rejoining after a crash" above).
+        self.caught_up = {name: not rejoining for name in partitions}
+        # The incarnation each other broker last reported, to address messages to.
+        self.peer_incarnations = {peer: None for peer in self.peers}
 
     def is_leader(self, name):
         return self.leaders[name] == self.id
@@ -112,7 +138,9 @@ class BrokerNode:
         It carries up to `batch` entries the follower is missing (none when
         it is up to date, which makes it a heartbeat), the msg_id and epoch
         of the entry just before them so the follower can check its log
-        matches, and the leader's commit index, epoch, and log length.
+        matches, and the leader's commit index and epoch. It also says which
+        incarnation of the follower it is for and how long the leader's log
+        is, so a rejoining follower can tell when it has caught up.
         """
         partition = self.partitions[name]
         start = min(self.follower_lengths[name][follower], len(partition))
@@ -125,18 +153,22 @@ class BrokerNode:
             "prev_epoch": prev["epoch"] if prev else None,
             "entries": partition.read_uncommitted(start)[:batch],
             "commit_index": partition.commit_index,
+            "to": self.peer_incarnations[follower],
             "length": len(partition),
         }
 
-    def record_reply(self, name, follower, message, accepted, length, now=None):
+    def record_reply(self, name, follower, message, accepted, length, now=None, incarnation=None):
         """Update what `follower` is known to have from its reply to `message`.
 
         If it accepted, it now matches the leader up to the end of the
         message. If not, the message didn't attach, and `length` is where the
         follower asks the leader to resend from (never later than one entry
         before this message). A reply to a message sent in an earlier epoch
-        is ignored. Returns True if the commit index moved.
+        is ignored, apart from the follower's `incarnation`, which the next
+        messages are addressed to. Returns True if the commit index moved.
         """
+        if incarnation is not None:
+            self.peer_incarnations[follower] = incarnation
         if not self.is_leader(name) or message["epoch"] != self.partitions[name].epoch:
             return False
         self.last_contact[name][follower] = _now(now)
@@ -173,7 +205,7 @@ class BrokerNode:
         return False
 
     def replicate(self, name, leader, epoch, start, entries, leader_commit,
-                  prev_msg_id=None, prev_epoch=None, now=None, leader_length=None):
+                  prev_msg_id=None, prev_epoch=None, now=None, to=None, leader_length=None):
         """Store entries the leader sent and follow its commit index.
 
         Returns (accepted, length). When accepted, `length` is this copy's
@@ -188,6 +220,10 @@ class BrokerNode:
         Once a message brings this copy up to the end of the leader's log
         (`leader_length`, when the message was sent), lines past that end
         written by earlier leaders are dropped (see Partition.drop_stale_tail).
+
+        A rejoining broker has caught up once it accepts a message addressed
+        to its own incarnation (`to`) that ends where the leader's log ended
+        (`leader_length`) and brings its commit index up to the leader's.
 
         Messages from an older epoch raise StaleEpochError. A newer epoch
         means another broker has taken over: this broker follows it,
@@ -218,6 +254,9 @@ class BrokerNode:
             # This copy now matches the leader's whole log: lines past its end
             # left by earlier leaders can never be committed, so drop them.
             partition.drop_stale_tail(leader_length, epoch)
+        if (not self.caught_up[name] and to == self.incarnation and leader_length is not None
+                and start + len(entries) >= leader_length and partition.commit_index >= leader_commit):
+            self.caught_up[name] = True
         return True, len(partition)
 
     def rank(self, name):
@@ -230,11 +269,11 @@ class BrokerNode:
         It waits `leader_timeout` after it last heard from a leader, plus
         `stagger` for each broker ahead of it in the preference order, so
         brokers further down the order only try if the ones before them
-        haven't taken over.
+        haven't taken over. A rejoining broker that hasn't caught up never tries.
         """
         heard = self.last_heard[name]
         waited = _now(now) - (self.started if heard is None else heard)
-        return not self.is_leader(name) and waited >= self.leader_timeout + self.rank(name) * self.stagger
+        return not self.is_leader(name) and self.caught_up[name] and waited >= self.leader_timeout + self.rank(name) * self.stagger
 
     def wait_again(self, name, now=None):
         """Restart the takeover timer, after an attempt that didn't succeed."""
@@ -254,8 +293,9 @@ class BrokerNode:
         This broker refuses if it leads `name`, if it heard from a leader in
         the last `leader_timeout` seconds, if it started less than half that
         ago (a restarted broker first gives the current leader a chance to
-        reach it), or if it already knows `epoch` (it agrees to at most one
-        broker per epoch). With `dry_run`, it only says
+        reach it), if it is rejoining after a crash and hasn't caught up yet
+        (see the module docstring), or if it already knows `epoch` (it
+        agrees to at most one broker per epoch). With `dry_run`, it only says
         whether it would agree, so a broker cut off from the others can find
         out without raising anyone's epoch. Otherwise agreeing moves this
         broker to `epoch`, so it ignores the old leader from then on, and the
@@ -272,6 +312,8 @@ class BrokerNode:
             reason = "leader_alive"
         elif now - self.started < self.leader_timeout / 2:
             reason = "just_started"
+        elif not self.caught_up[name]:
+            reason = "catching_up"
         elif epoch <= partition.epoch:
             reason = "epoch_taken"
         else:
@@ -363,6 +405,7 @@ class BrokerNode:
         """Return a summary of every partition, for the dashboard."""
         return {
             "broker_id": self.id,
+            "incarnation": self.incarnation,
             "partitions": {
                 name: {
                     "role": "leader" if self.is_leader(name) else "follower",
@@ -371,6 +414,7 @@ class BrokerNode:
                     "length": len(partition),
                     "commit_index": partition.commit_index,
                     "follower_lengths": self.follower_lengths.get(name),
+                    "caught_up": self.caught_up[name],
                     "last_entries": partition.read_uncommitted(max(0, len(partition) - tail)),
                 }
                 for name, partition in self.partitions.items()

@@ -67,15 +67,18 @@ def test_unacked_line_is_stored_once_and_not_readable(broker1):
 
 
 def test_follower_accepts_replicated_entries(broker2):
-    reply = replicate(broker2, 0, [entry(0), entry(1)], commit_index=0)
-    assert reply.json() == {"accepted": True, "length": 2}
+    reply = replicate(broker2, 0, [entry(0), entry(1)], commit_index=0).json()
+    incarnation = reply.pop("incarnation")
+    assert reply == {"accepted": True, "length": 2}
+    assert incarnation == broker2.get("/state").json()["incarnation"]  # the leader addresses its next messages to it
     login = broker2.get("/state").json()["partitions"]["login"]
     assert (login["role"], login["length"], login["commit_index"]) == ("follower", 2, 0)
 
 
 def test_follower_reports_length_on_gap(broker2):
     replicate(broker2, 0, [entry(0)])
-    assert replicate(broker2, 3, [entry(3)]).json() == {"accepted": False, "length": 1}
+    reply = replicate(broker2, 3, [entry(3)]).json()
+    assert (reply["accepted"], reply["length"]) == (False, 1)
 
 
 def test_follower_rejects_wrong_leader_and_stale_epoch(broker2):

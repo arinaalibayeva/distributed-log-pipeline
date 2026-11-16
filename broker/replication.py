@@ -102,7 +102,8 @@ class Replicator:
             self._learn_epoch(name, follower, response)
             return False
         reply = response.json()
-        self.node.record_reply(name, follower, message, reply["accepted"], reply["length"], time.monotonic())
+        self.node.record_reply(name, follower, message, reply["accepted"], reply["length"], time.monotonic(),
+                               incarnation=reply.get("incarnation"))
         self._report(name, follower, "ok")
         return reply["accepted"]
 

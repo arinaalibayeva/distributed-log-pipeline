@@ -64,12 +64,12 @@ def test_leader_without_a_majority_steps_down_and_never_commits_its_unacked_line
 
 
 def test_unacked_line_is_stored_once_after_a_majority_returns(cluster):
-    cluster.stop(2)
-    cluster.stop(3)
+    cluster.cut_off(2)
+    cluster.cut_off(3)
     producer = Producer("login", cluster.client())
     producer.add([make_line(0)])
     assert producer.flush() is False
-    cluster.start(2)
+    cluster.reconnect(2)
     wait_until(producer.flush, message="the retried line to be acked")
     leader = cluster.wait_for_leader("login")
     wait_for_copies(cluster, "login", 1, brokers=(1, 2))

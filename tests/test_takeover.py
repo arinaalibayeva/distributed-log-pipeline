@@ -35,13 +35,13 @@ def take_over(candidate, voters, name="login", now=LATER, attempts=2):
 
 
 def deliver(leader, follower, name="login", now=LATER):
-    """Send one replication message and record the reply."""
+    """Send one replication message and record the reply, as the server does."""
     m = leader.message_for(name, follower.id, batch=100)
     accepted, length = follower.replicate(
         name, m["leader"], m["epoch"], m["start"], m["entries"], m["commit_index"],
-        m["prev_msg_id"], m["prev_epoch"], now=now, leader_length=m["length"],
+        m["prev_msg_id"], m["prev_epoch"], now=now, to=m["to"], leader_length=m["length"],
     )
-    leader.record_reply(name, follower.id, m, accepted, length, now=now)
+    leader.record_reply(name, follower.id, m, accepted, length, now=now, incarnation=follower.incarnation)
 
 
 def sync(leader, follower, name="login", now=LATER):
@@ -277,6 +277,62 @@ def test_lines_from_an_older_epoch_wait_for_one_of_the_current_epoch():
     node.append("login", make_line(1))  # epoch 1
     node.record_follower("login", 2, 2)
     assert node.partitions["login"].commit_index == 1
+
+
+def rejoin(broker_id, now=LATER):
+    """Broker `broker_id` coming back empty after a crash."""
+    return BrokerNode(broker_id, rejoining=True, now=now)
+
+
+def test_a_broker_back_from_a_crash_cant_help_a_lagging_broker_take_over():
+    # Lines 0-4 are committed on brokers 1 and 3 only. Broker 3 crashes and
+    # comes back empty; then broker 1 dies. Broker 2 lacks the lines, and
+    # with the empty broker 3's agreement would lead without them: acked
+    # lines lost. Broker 3 refuses until it has caught up with a leader.
+    nodes = cluster()
+    for n in range(5):
+        nodes[1].append("login", make_line(n))
+    sync(nodes[1], nodes[3], now=1.0)
+    assert nodes[1].partitions["login"].commit_index == 4
+    back = rejoin(3)
+    assert back.grant("login", 2, 1, -1, now=LATER + 5)["reason"] == "catching_up"
+    assert take_over(nodes[2], [back], now=LATER + 5) is False
+    assert not back.should_take_over("login", now=LATER + 5)
+
+
+def test_a_rejoining_broker_catches_up_from_a_message_meant_for_it():
+    nodes = cluster()
+    for n in range(5):
+        nodes[1].append("login", make_line(n))
+    sync(nodes[1], nodes[2], now=1.0)
+    back = rejoin(3)
+    # The first exchange tells the leader who it is talking to; only a
+    # message addressed to this incarnation, carrying the whole log, counts.
+    deliver(nodes[1], back)
+    message = nodes[1].message_for("login", 3, batch=100)
+    assert message["to"] == back.incarnation
+    sync(nodes[1], back)
+    assert back.caught_up["login"]
+    assert msg_ids(back) == [f"login-{n}" for n in range(5)]
+    assert back.grant("login", 2, 2, 4, now=LATER + 5)["granted"] is True
+
+
+def test_a_late_message_sent_before_the_crash_doesnt_count_as_catching_up():
+    nodes = cluster()
+    for n in range(3):
+        nodes[1].append("login", make_line(n))
+    sync(nodes[1], nodes[3], now=1.0)
+    old = nodes[3].incarnation
+    late = nodes[1].message_for("login", 3, batch=100)  # addressed to the broker before it crashed
+    assert late["to"] == old
+    back = rejoin(3)
+    late = {**late, "start": 0, "prev_msg_id": None, "prev_epoch": None,
+            "entries": nodes[1].partitions["login"].read_uncommitted(0)}
+    accepted, _ = back.replicate("login", late["leader"], late["epoch"], late["start"], late["entries"],
+                                 late["commit_index"], late["prev_msg_id"], late["prev_epoch"],
+                                 now=LATER, to=late["to"], leader_length=late["length"])
+    assert accepted and len(back.partitions["login"]) == 3
+    assert not back.caught_up["login"]  # it has the lines, but can't know nothing newer exists
 
 
 def test_stepping_down_keeps_inherited_lines_another_leader_may_have_acked():

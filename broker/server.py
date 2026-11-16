@@ -3,6 +3,7 @@
 Run one per broker:
 
     python -m broker.server 1
+    python -m broker.server 1 --rejoin   # coming back after a crash (see "Rejoining" in node.py)
 
 Endpoints:
     POST /partitions/{name}/append      store a log line; replies once it is committed (leader only)
@@ -60,6 +61,7 @@ class ReplicateRequest(BaseModel):
     prev_epoch: int | None = None
     entries: list[Entry]
     commit_index: int = Field(ge=-1)
+    to: str | None = None  # the incarnation of this broker the leader means to reach
     length: int | None = Field(None, ge=0)  # the leader's log length when it sent this
 
 
@@ -76,7 +78,7 @@ class TakeoverRequest(BaseModel):
 
 
 def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_timeout=1.0,
-               leader_timeout=1.5, stagger=0.5, transport=None):
+               leader_timeout=1.5, stagger=0.5, transport=None, rejoining=False):
     """Build the app for one broker.
 
     `brokers` maps every broker ID to its URL. `interval` and `batch` tune
@@ -85,9 +87,11 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
     `leader_timeout` and `stagger` set when a follower takes over from a
     quiet leader (see BrokerNode). `transport` replaces the HTTP transport
     used to reach other brokers, for tests; messages still pass through the
-    chaos controls first.
+    chaos controls first. `rejoining` marks a broker that is coming back
+    after a crash (see BrokerNode).
     """
-    node = BrokerNode(broker_id, list(brokers), leader_timeout=leader_timeout, stagger=stagger)
+    node = BrokerNode(broker_id, list(brokers), leader_timeout=leader_timeout, stagger=stagger,
+                      rejoining=rejoining)
     chaos = Chaos()
     transport = ChaosTransport(chaos, brokers, inner=transport)
     replicator = Replicator(node, brokers, interval=interval, batch=batch, transport=transport)
@@ -162,11 +166,11 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
             accepted, length = node.replicate(
                 name, request.leader, request.epoch, request.start, entries,
                 request.commit_index, request.prev_msg_id, request.prev_epoch,
-                leader_length=request.length,
+                to=request.to, leader_length=request.length,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        return {"accepted": accepted, "length": length}
+        return {"accepted": accepted, "length": length, "incarnation": node.incarnation}
 
     @app.post("/partitions/{name}/takeover")
     async def takeover_request(name: str, request: TakeoverRequest):
@@ -200,12 +204,16 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
 
 
 def main():
-    if len(sys.argv) != 2 or not sys.argv[1].isdigit() or int(sys.argv[1]) not in config.BROKERS:
-        sys.exit(f"usage: python -m broker.server <broker id: {', '.join(map(str, config.BROKERS))}>")
-    broker_id = int(sys.argv[1])
+    args = sys.argv[1:]
+    rejoining = "--rejoin" in args
+    args = [a for a in args if a != "--rejoin"]
+    if len(args) != 1 or not args[0].isdigit() or int(args[0]) not in config.BROKERS:
+        sys.exit(f"usage: python -m broker.server <broker id: {', '.join(map(str, config.BROKERS))}> [--rejoin]")
+    broker_id = int(args[0])
     port = config.port_of(broker_id)
-    print(f"broker {broker_id} listening on port {port}", flush=True)
-    uvicorn.run(create_app(broker_id), host="127.0.0.1", port=port, log_level="warning")
+    print(f"broker {broker_id} listening on port {port}" + (" (rejoining after a crash)" if rejoining else ""),
+          flush=True)
+    uvicorn.run(create_app(broker_id, rejoining=rejoining), host="127.0.0.1", port=port, log_level="warning")
 
 
 if __name__ == "__main__":
