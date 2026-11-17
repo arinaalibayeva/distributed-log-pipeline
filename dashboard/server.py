@@ -7,6 +7,7 @@ process dies and its in-memory log is gone) and start it again. Stopping the
 dashboard stops the brokers it started. It can also make brokers lose the
 messages they send each other (see broker/chaos.py), setting every broker
 so that, for example, a cut-off broker is cut off in both directions.
+It can delay those messages too, and break individual links or one direction only.
 
 In the background it looks at the cluster every second to keep a timeline
 of what happened (see events.py). It also shows what the producers report
@@ -20,9 +21,13 @@ Endpoints:
     POST /brokers/{id}/kill     kill a broker's process
     POST /brokers/{id}/restart  start a broker again (it comes back empty, and rejoins)
     POST /chaos/cut-off/{id}    lose every message between that broker and the others
-    POST /chaos/reconnect/{id}  undo cut-off for that broker only
+    POST /chaos/one-way/{id}    break one direction only: {"direction": "deaf"} (it sends, but hears
+                                nothing back) or {"direction": "mute"} (it hears, but can't be heard)
+    POST /chaos/cut-link        lose every message between two brokers only: {"brokers": [1, 2]}
+    POST /chaos/reconnect/{id}  undo all of that for that broker only
     POST /chaos/drop            lose a share of all messages between brokers: {"rate": 0.3}
-    POST /chaos/heal            stop losing messages
+    POST /chaos/delay           delay a share of them by up to max_delay s: {"rate": 0.3, "max_delay": 60}
+    POST /chaos/heal            stop losing and delaying messages
     POST /producers/{service}/pause   stop that producer making new lines (it still resends waiting ones)
     POST /producers/{service}/resume  start it again
 """
@@ -41,6 +46,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from typing import Literal
 
 from broker import config
 from dashboard.events import IN_SYNC, EventLog
@@ -108,6 +114,19 @@ class DropRate(BaseModel):
     rate: float = Field(ge=0, le=1)
 
 
+class OneWay(BaseModel):
+    direction: Literal["deaf", "mute"]
+
+
+class Link(BaseModel):
+    brokers: tuple[int, int]
+
+
+class Delay(BaseModel):
+    rate: float = Field(ge=0, le=1)
+    max_delay: float = Field(60.0, ge=0, le=300)
+
+
 def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_every=1.0):
     """Build the dashboard app.
 
@@ -133,6 +152,8 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
 
     app = FastAPI(title="dashboard", lifespan=lifespan)
     app.state.cut_off = set()  # brokers cut off from the others, until reconnected or healed
+    app.state.one_way = {}  # broker -> "deaf" or "mute"
+    app.state.cut_links = set()  # frozensets of two brokers that can't reach each other
     app.state.events = EventLog(config.PARTITIONS)
     events = app.state.events
 
@@ -151,7 +172,8 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         """Record what changed in the cluster since the last look, every `watch_every` seconds."""
         while True:
             try:
-                events.observe(await fetch_states(), processes.statuses() if processes is not None else None)
+                states = await fetch_states()
+                events.observe(states, processes.statuses() if processes is not None else None)
             except Exception as exc:  # keep watching even if one look fails oddly
                 print(f"dashboard watcher: {exc!r}", flush=True)
             await asyncio.sleep(watch_every)
@@ -206,6 +228,8 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
             # (starting up, or hung) rather than stopped.
             "processes": processes.statuses() if processes is not None else None,
             "cut_off": sorted(app.state.cut_off),
+            "one_way": app.state.one_way,
+            "cut_links": sorted(sorted(link) for link in app.state.cut_links),
             "controls": processes is not None,
             "producers": read_producers(),
             "events": events.recent(30),
@@ -239,18 +263,30 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         return control_producer(service, lambda c: c.update(paused=False))
 
     async def apply_cut_offs():
-        """Set every broker's blocked list from the brokers that were cut off.
+        """Set every broker's blocked and no-reply lists from the network the dashboard broke.
 
-        The dashboard remembers which brokers it cut off: with two cut off,
-        the third blocks everyone too, so the brokers' settings alone can't
-        say which ones were meant to be cut off.
+        The dashboard remembers which brokers it cut off, which links it
+        cut, and which brokers it made deaf or mute: with two cut off, the
+        third blocks everyone too, so the brokers' settings alone can't say
+        which ones were meant to be cut off. A message from b to o is lost
+        if either is cut off, their link is cut, o is deaf or b is mute; it
+        arrives but its reply is lost if b is deaf or o is mute.
         """
-        cut = app.state.cut_off
+        cut, one_way, links = app.state.cut_off, app.state.one_way, app.state.cut_links
 
-        def blocked(b):
-            return {"blocked": [o for o in brokers if o != b and (b in cut or o in cut)]}
+        def lost(b, o):
+            return (b in cut or o in cut or frozenset((b, o)) in links
+                    or one_way.get(o) == "deaf" or one_way.get(b) == "mute")
 
-        return await admin_all("chaos", blocked)
+        def settings(b):
+            others = [o for o in brokers if o != b]
+            blocked = [o for o in others if lost(b, o)]
+            no_reply = [o for o in others if o not in blocked
+                        and (one_way.get(b) == "deaf" or one_way.get(o) == "mute")]
+            return {"blocked": blocked, "no_reply": no_reply}
+
+        return await admin_all("chaos", settings)
+
 
     @app.post("/chaos/cut-off/{broker_id}")
     async def cut_off(broker_id: int):
@@ -259,10 +295,31 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         events.add("action", f"cut off broker {broker_id}")
         return await apply_cut_offs()
 
+    @app.post("/chaos/one-way/{broker_id}")
+    async def one_way(broker_id: int, setting: OneWay):
+        check_broker(broker_id)
+        app.state.one_way[broker_id] = setting.direction
+        events.add("action", f"broker {broker_id} now " + (
+            "sends but hears nothing back" if setting.direction == "deaf" else "hears everything but can't be heard"))
+        return await apply_cut_offs()
+
+    @app.post("/chaos/cut-link")
+    async def cut_link(link: Link):
+        a, b = link.brokers
+        check_broker(a)
+        check_broker(b)
+        if a == b:
+            raise HTTPException(status_code=400, detail="a link joins two different brokers")
+        app.state.cut_links.add(frozenset((a, b)))
+        events.add("action", f"cut the link between brokers {a} and {b}")
+        return await apply_cut_offs()
+
     @app.post("/chaos/reconnect/{broker_id}")
     async def reconnect(broker_id: int):
         check_broker(broker_id)
         app.state.cut_off.discard(broker_id)
+        app.state.one_way.pop(broker_id, None)
+        app.state.cut_links = {link for link in app.state.cut_links if broker_id not in link}
         events.add("action", f"reconnected broker {broker_id}")
         return await apply_cut_offs()
 
@@ -271,11 +328,20 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         events.add("action", f"brokers now lose {setting.rate:.0%} of their messages")
         return await admin_all("chaos", lambda b: {"drop_rate": setting.rate})
 
+    @app.post("/chaos/delay")
+    async def delay(setting: Delay):
+        events.add("action", f"brokers now delay {setting.rate:.0%} of their messages by up to "
+                             f"{setting.max_delay:g} s")
+        return await admin_all("chaos", lambda b: {"delay_rate": setting.rate, "max_delay": setting.max_delay})
+
     @app.post("/chaos/heal")
     async def heal():
         app.state.cut_off.clear()
+        app.state.one_way.clear()
+        app.state.cut_links.clear()
         events.add("action", "healed the network")
         return await admin_all("heal", lambda b: None)
+
 
     @app.post("/brokers/{broker_id}/kill")
     async def kill(broker_id: int):

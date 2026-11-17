@@ -3,8 +3,10 @@
     python scripts/chaos.py kill 2        # kill broker 2 (its log is lost)
     python scripts/chaos.py restart 2     # start it again, empty
     python scripts/chaos.py cut-off 1     # lose every message between broker 1 and the others
+    python scripts/chaos.py one-way 1 deaf  # broker 1 sends, but hears nothing back (or: mute)
     python scripts/chaos.py drop 30%      # lose 30% of all messages between brokers
-    python scripts/chaos.py heal          # stop losing messages
+    python scripts/chaos.py delay 30% 60  # delay 30% of them, by up to 60 s each
+    python scripts/chaos.py heal          # stop losing and delaying messages
     python scripts/chaos.py status        # who is up, who leads, what is being lost
 
 It sends each command to the dashboard server (started by start_cluster.sh),
@@ -45,8 +47,15 @@ def describe(cluster):
         notes = []
         if chaos["blocked"]:
             notes.append(f"not reaching broker {', '.join(map(str, chaos['blocked']))}")
+        if chaos.get("no_reply"):
+            notes.append(f"hearing nothing back from broker {', '.join(map(str, chaos['no_reply']))}")
         if chaos["drop_rate"]:
             notes.append(f"losing {chaos['drop_rate']:.0%} of messages")
+        if chaos.get("delay_rate"):
+            notes.append(f"delaying {chaos['delay_rate']:.0%} of messages by up to {chaos['max_delay']:g} s")
+        late = state.get("messages", {}).get("late_in_flight")
+        if late:
+            notes.append(f"{late} delayed messages on their way")
         lines.append(f"broker {broker_id}: up" + (f" ({'; '.join(notes)})" if notes else ""))
     states = {b: s for b, s in brokers.items()}
     for name in cluster["partitions"]:
@@ -68,6 +77,13 @@ def run(args, http):
     elif args.command == "drop":
         reply = http.post("/chaos/drop", json={"rate": args.rate})
         done = f"brokers now lose {args.rate:.0%} of the messages they send each other"
+    elif args.command == "delay":
+        reply = http.post("/chaos/delay", json={"rate": args.rate, "max_delay": args.max_delay})
+        done = f"brokers now delay {args.rate:.0%} of the messages they send each other, by up to {args.max_delay:g} s"
+    elif args.command == "one-way":
+        reply = http.post(f"/chaos/one-way/{args.broker}", json={"direction": args.direction})
+        done = f"broker {args.broker} now " + ("sends but hears nothing back" if args.direction == "deaf"
+                                               else "hears everything but can't be heard")
     else:
         reply = http.post("/chaos/heal")
         done = "network healed"
@@ -88,7 +104,14 @@ def parser():
                             ("cut-off", "lose every message between a broker and the others")):
         commands.add_parser(name, help=help_text).add_argument("broker", type=int)
     commands.add_parser("drop", help="lose a share of all messages between brokers").add_argument("rate", type=parse_rate)
-    commands.add_parser("heal", help="stop losing messages")
+    delay = commands.add_parser("delay", help="delay a share of all messages between brokers")
+    delay.add_argument("rate", type=parse_rate)
+    delay.add_argument("max_delay", type=float, nargs="?", default=60.0, help="longest delay in seconds (default 60)")
+    one_way = commands.add_parser("one-way", help="break one direction of a broker's links")
+    one_way.add_argument("broker", type=int)
+    one_way.add_argument("direction", choices=("deaf", "mute"),
+                         help="deaf: it sends but hears nothing back; mute: it hears but can't be heard")
+    commands.add_parser("heal", help="stop losing and delaying messages")
     commands.add_parser("status", help="show who is up, who leads, and what is being lost")
     return p
 

@@ -95,6 +95,16 @@ def test_drop_rate_is_set_on_every_broker_and_skips_dead_ones(cluster):
     assert [cluster.apps[b].state.chaos.drop_rate for b in (1, 2)] == [0.3, 0.3]
 
 
+def test_delay_is_set_on_every_broker(cluster):
+    with TestClient(create_app(brokers=cluster.brokers)) as client:
+        reply = client.post("/chaos/delay", json={"rate": 0.3, "max_delay": 60}).json()
+        assert reply["brokers"]["1"]["delay_rate"] == 0.3
+        assert client.post("/chaos/delay", json={"rate": 0.3, "max_delay": 9999}).status_code == 422
+        assert all((c["delay_rate"], c["max_delay"]) == (0.3, 60) for c in chaos_of(cluster).values())
+        client.post("/chaos/heal")
+    assert all(c["delay_rate"] == 0 for c in chaos_of(cluster).values())
+
+
 def test_cluster_reports_whether_each_process_runs(processes):
     with TestClient(create_app(brokers={1: "http://127.0.0.1:1", 2: "http://127.0.0.1:2", 3: "http://127.0.0.1:3"},
                                processes=processes)) as client:
@@ -169,3 +179,27 @@ def test_timeline_notices_a_crash_and_the_takeover(cluster, tmp_path):
         wait_until(lambda: any(t.startswith("broker 2 became login leader") for t in texts()),
                    message="the takeover to be noticed")
         assert len(client.get("/cluster").json()["events"]) <= 30
+
+
+def links_of(cluster):
+    return {b: (c["blocked"], c["no_reply"]) for b, c in chaos_of(cluster).items()}
+
+
+def test_one_way_breaks_and_cut_links_set_each_brokers_side(cluster):
+    with TestClient(create_app(brokers=cluster.brokers)) as client:
+        # Deaf: what broker 2 sends arrives but the replies are lost, and nothing reaches it.
+        assert client.post("/chaos/one-way/2", json={"direction": "deaf"}).status_code == 200
+        assert links_of(cluster) == {1: ([2], []), 2: ([], [1, 3]), 3: ([2], [])}
+        assert client.get("/cluster").json()["one_way"] == {"2": "deaf"}
+        # Mute: broker 2 hears everything, but nothing it sends (replies included) gets out.
+        client.post("/chaos/one-way/2", json={"direction": "mute"})
+        assert links_of(cluster) == {1: ([], [2]), 2: ([1, 3], []), 3: ([], [2])}
+        client.post("/chaos/reconnect/2")
+        # A cut link: brokers 1 and 3 can't reach each other; both still reach broker 2.
+        assert client.post("/chaos/cut-link", json={"brokers": [1, 3]}).status_code == 200
+        assert links_of(cluster) == {1: ([3], []), 2: ([], []), 3: ([1], [])}
+        assert client.get("/cluster").json()["cut_links"] == [[1, 3]]
+        assert client.post("/chaos/cut-link", json={"brokers": [1, 1]}).status_code == 400
+        assert client.post("/chaos/one-way/2", json={"direction": "sideways"}).status_code == 422
+        client.post("/chaos/heal")
+        assert links_of(cluster) == {1: ([], []), 2: ([], []), 3: ([], [])}
