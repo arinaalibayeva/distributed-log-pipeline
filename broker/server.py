@@ -12,8 +12,8 @@ Endpoints:
     POST /partitions/{name}/takeover    another broker asks to take over the partition
     GET  /state                         summary of every partition, for the dashboard
     GET  /admin/chaos                   which messages to other brokers are being lost
-    POST /admin/chaos                   lose messages to some brokers, or a share of all (see chaos.py)
-    POST /admin/heal                    stop losing messages
+    POST /admin/chaos                   lose or delay messages to other brokers (see chaos.py)
+    POST /admin/heal                    stop losing and delaying messages
 
 A request for a partition this broker doesn't lead gets a 421 response with
 the leader's ID (null while it knows no leader), so the client can retry
@@ -67,7 +67,10 @@ class ReplicateRequest(BaseModel):
 
 class ChaosSettings(BaseModel):
     blocked: list[int] | None = None
+    no_reply: list[int] | None = None
     drop_rate: float | None = Field(None, ge=0, le=1)
+    delay_rate: float | None = Field(None, ge=0, le=1)
+    max_delay: float | None = Field(None, ge=0, le=300)
 
 
 class TakeoverRequest(BaseModel):
@@ -180,7 +183,7 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
 
     @app.get("/state")
     async def state():
-        return {**node.state(), "chaos": chaos.settings()}
+        return {**node.state(), "chaos": chaos.settings(), "messages": chaos.stats}
 
     @app.get("/admin/chaos")
     async def get_chaos():
@@ -188,16 +191,17 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
 
     @app.post("/admin/chaos")
     async def set_chaos(settings: ChaosSettings):
-        if settings.blocked is not None and not set(settings.blocked) <= set(node.peers):
-            raise HTTPException(status_code=400, detail=f"can only block other brokers: {node.peers}")
-        chaos.update(settings.blocked, settings.drop_rate)
+        for chosen in (settings.blocked, settings.no_reply):
+            if chosen is not None and not set(chosen) <= set(node.peers):
+                raise HTTPException(status_code=400, detail=f"can only block other brokers: {node.peers}")
+        chaos.update(settings.blocked, settings.drop_rate, settings.delay_rate, settings.max_delay, settings.no_reply)
         print(f"chaos: {chaos.settings()}", flush=True)
         return chaos.settings()
 
     @app.post("/admin/heal")
     async def heal():
         chaos.heal()
-        print("chaos: healed", flush=True)
+        print(f"chaos: healed ({chaos.stats['late_in_flight']} delayed messages still on their way)", flush=True)
         return chaos.settings()
 
     return app

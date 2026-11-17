@@ -73,16 +73,16 @@ def chaos_of(cluster):
 def test_cut_off_blocks_both_directions_and_heal_undoes_it(cluster):
     with TestClient(create_app(brokers=cluster.brokers)) as client:
         reply = client.post("/chaos/cut-off/2").json()
-        assert reply["brokers"]["2"] == {"blocked": [1, 3], "drop_rate": 0.0}
+        assert reply["brokers"]["2"] == {"blocked": [1, 3], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []}
         assert chaos_of(cluster) == {
-            1: {"blocked": [2], "drop_rate": 0.0},
-            2: {"blocked": [1, 3], "drop_rate": 0.0},
-            3: {"blocked": [2], "drop_rate": 0.0},
+            1: {"blocked": [2], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
+            2: {"blocked": [1, 3], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
+            3: {"blocked": [2], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
         }
         client.post("/chaos/cut-off/3")  # adds to what broker 1 already blocks
-        assert chaos_of(cluster)[1] == {"blocked": [2, 3], "drop_rate": 0.0}
+        assert chaos_of(cluster)[1] == {"blocked": [2, 3], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []}
         client.post("/chaos/heal")
-        assert all(c == {"blocked": [], "drop_rate": 0.0} for c in chaos_of(cluster).values())
+        assert all(c == {"blocked": [], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []} for c in chaos_of(cluster).values())
 
 
 def test_drop_rate_is_set_on_every_broker_and_skips_dead_ones(cluster):
@@ -117,13 +117,13 @@ def test_reconnect_undoes_one_cut_off_and_keeps_the_rest(cluster):
         assert client.get("/cluster").json()["cut_off"] == [2, 3]
         client.post("/chaos/drop", json={"rate": 0.1})
         reply = client.post("/chaos/reconnect/2").json()
-        assert reply["brokers"]["2"] == {"blocked": [3], "drop_rate": 0.1}  # 3 is still cut off
+        assert reply["brokers"]["2"] == {"blocked": [3], "drop_rate": 0.1, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []}  # 3 is still cut off
         assert client.get("/cluster").json()["cut_off"] == [3]
         assert client.post("/chaos/reconnect/9").status_code == 404
     assert chaos_of(cluster) == {
-        1: {"blocked": [3], "drop_rate": 0.1},
-        2: {"blocked": [3], "drop_rate": 0.1},
-        3: {"blocked": [1, 2], "drop_rate": 0.1},
+        1: {"blocked": [3], "drop_rate": 0.1, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
+        2: {"blocked": [3], "drop_rate": 0.1, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
+        3: {"blocked": [1, 2], "drop_rate": 0.1, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []},
     }
 
 

@@ -40,7 +40,7 @@ def test_cut_off_drop_and_heal(cluster, dashboard):
     status = chaos(dashboard, "status").splitlines()
     assert status[2] == "broker 3: up (not reaching broker 1, 2; losing 30% of messages)"
     assert chaos(dashboard, "heal") == "network healed"
-    assert all(cluster.apps[b].state.chaos.settings() == {"blocked": [], "drop_rate": 0.0} for b in (1, 2, 3))
+    assert all(cluster.apps[b].state.chaos.settings() == {"blocked": [], "drop_rate": 0.0, "delay_rate": 0.0, "max_delay": 0.0, "no_reply": []} for b in (1, 2, 3))
 
 
 def test_dead_brokers_are_reported(cluster, dashboard):
