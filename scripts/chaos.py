@@ -7,6 +7,9 @@
     python scripts/chaos.py drop 30%      # lose 30% of all messages between brokers
     python scripts/chaos.py delay 30% 60  # delay 30% of them, by up to 60 s each
     python scripts/chaos.py heal          # stop losing and delaying messages
+    python scripts/chaos.py storm         # run the crash-and-rejoin chaos test (the dashboard shows it)
+    python scripts/chaos.py storm partitions  # run the shifting-partitions chaos test
+    python scripts/chaos.py storm stop    # stop it early
     python scripts/chaos.py status        # who is up, who leads, what is being lost
 
 It sends each command to the dashboard server (started by start_cluster.sh),
@@ -61,6 +64,12 @@ def describe(cluster):
     for name in cluster["partitions"]:
         leader = leader_of(states, name)
         lines.append(f"{name}: " + (f"led by broker {leader[0]} in epoch {leader[1]}" if leader else "no leader"))
+    storm = cluster.get("storm") or {}
+    if storm.get("phase") in ("chaos", "recovering"):
+        lines.append(f"chaos test ({storm['title'].lower()}): "
+                     + ("running" if storm["phase"] == "chaos" else "chaos stopped, waiting for normal"))
+    elif storm.get("result"):
+        lines.append(f"chaos test ({storm['title'].lower()}): {storm['result']}")
     return "\n".join(lines)
 
 
@@ -84,6 +93,13 @@ def run(args, http):
         reply = http.post(f"/chaos/one-way/{args.broker}", json={"direction": args.direction})
         done = f"broker {args.broker} now " + ("sends but hears nothing back" if args.direction == "deaf"
                                                else "hears everything but can't be heard")
+    elif args.command == "storm":
+        if args.what == "stop":
+            reply = http.post("/chaos/storm/stop")
+            done = "stopped the chaos test and healed the network"
+        else:
+            reply = http.post("/chaos/storm/start", json={"scenario": args.what})
+            done = "started the chaos test; watch it on the dashboard, or run `status`"
     else:
         reply = http.post("/chaos/heal")
         done = "network healed"
@@ -111,6 +127,8 @@ def parser():
     one_way.add_argument("broker", type=int)
     one_way.add_argument("direction", choices=("deaf", "mute"),
                          help="deaf: it sends but hears nothing back; mute: it hears but can't be heard")
+    storm = commands.add_parser("storm", help="run a chaos test (many failures at once), or stop it")
+    storm.add_argument("what", nargs="?", choices=("crashes", "partitions", "stop"), default="crashes")
     commands.add_parser("heal", help="stop losing and delaying messages")
     commands.add_parser("status", help="show who is up, who leads, and what is being lost")
     return p

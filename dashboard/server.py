@@ -7,7 +7,8 @@ process dies and its in-memory log is gone) and start it again. Stopping the
 dashboard stops the brokers it started. It can also make brokers lose the
 messages they send each other (see broker/chaos.py), setting every broker
 so that, for example, a cut-off broker is cut off in both directions.
-It can delay those messages too, and break individual links or one direction only.
+It can delay those messages too, and run the chaos test (see storm.py),
+which does all of this at once and then checks that the cluster recovers.
 
 In the background it looks at the cluster every second to keep a timeline
 of what happened (see events.py). It also shows what the producers report
@@ -28,6 +29,8 @@ Endpoints:
     POST /chaos/drop            lose a share of all messages between brokers: {"rate": 0.3}
     POST /chaos/delay           delay a share of them by up to max_delay s: {"rate": 0.3, "max_delay": 60}
     POST /chaos/heal            stop losing and delaying messages
+    POST /chaos/storm/start     run the chaos test (see storm.py)
+    POST /chaos/storm/stop      stop it early, heal the network and restart a broker it killed
     POST /producers/{service}/pause   stop that producer making new lines (it still resends waiting ones)
     POST /producers/{service}/resume  start it again
 """
@@ -40,6 +43,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import uvicorn
@@ -50,6 +54,7 @@ from typing import Literal
 
 from broker import config
 from dashboard.events import IN_SYNC, EventLog
+from dashboard.storm import SCENARIOS, Storm
 from producer.producer import ProducerFiles
 
 PAGE = Path(__file__).with_name("index.html")
@@ -122,6 +127,10 @@ class Link(BaseModel):
     brokers: tuple[int, int]
 
 
+class StormChoice(BaseModel):
+    scenario: str = "crashes"
+
+
 class Delay(BaseModel):
     rate: float = Field(ge=0, le=1)
     max_delay: float = Field(60.0, ge=0, le=300)
@@ -146,6 +155,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         yield
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        await storm.stop()
         if processes is not None:
             processes.kill_all()
         await app.state.http.aclose()
@@ -174,6 +184,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
             try:
                 states = await fetch_states()
                 events.observe(states, processes.statuses() if processes is not None else None)
+                storm.sample(states, config.PARTITIONS)
             except Exception as exc:  # keep watching even if one look fails oddly
                 print(f"dashboard watcher: {exc!r}", flush=True)
             await asyncio.sleep(watch_every)
@@ -234,6 +245,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
             "producers": read_producers(),
             "events": events.recent(30),
             "in_sync": IN_SYNC,
+            "storm": storm.view(),
         }
 
     def check_service(service):
@@ -287,6 +299,13 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
 
         return await admin_all("chaos", settings)
 
+    def network_trouble():
+        """The parts of the network the dashboard broke, in words."""
+        trouble = [f"broker {b} cut off" for b in sorted(app.state.cut_off)]
+        trouble += [f"broker {b} " + ("hears nothing" if d == "deaf" else "can't be heard")
+                    for b, d in sorted(app.state.one_way.items())]
+        trouble += [f"brokers {a} and {b} can't reach each other" for a, b in sorted(map(sorted, app.state.cut_links))]
+        return trouble
 
     @app.post("/chaos/cut-off/{broker_id}")
     async def cut_off(broker_id: int):
@@ -339,9 +358,27 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         app.state.cut_off.clear()
         app.state.one_way.clear()
         app.state.cut_links.clear()
+        storm_noise.clear()
         events.add("action", "healed the network")
         return await admin_all("heal", lambda b: None)
 
+    @app.post("/chaos/storm/start")
+    async def storm_start(choice: StormChoice | None = None):
+        scenario = (choice or StormChoice()).scenario
+        if scenario not in SCENARIOS:
+            raise HTTPException(status_code=404, detail=f"no chaos test {scenario!r}: try {', '.join(SCENARIOS)}")
+        if processes is None:
+            raise HTTPException(status_code=409, detail="this dashboard didn't start the brokers")
+        if not storm.start(scenario):
+            raise HTTPException(status_code=409, detail="a chaos test is already running")
+        events.add("action", f"started the chaos test: {SCENARIOS[scenario]['title'].lower()}")
+        return storm.view()
+
+    @app.post("/chaos/storm/stop")
+    async def storm_stop():
+        if not await storm.stop():
+            raise HTTPException(status_code=409, detail="the chaos test isn't running")
+        return storm.view()
 
     @app.post("/brokers/{broker_id}/kill")
     async def kill(broker_id: int):
@@ -356,6 +393,43 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         processes.start(broker_id, rejoin=True)
         events.add("action", f"restarted broker {broker_id}")
         return {"broker": broker_id, "running": True}
+
+    # ----- What the chaos test can do: the same as the buttons -----
+
+    storm_noise = {}  # the drop and delay settings the chaos test set, until healed
+
+    async def network(**settings):
+        storm_noise.update(settings)
+        events.add("action", f"brokers now lose {settings['drop_rate']:.0%} of their messages and delay "
+                             f"{settings['delay_rate']:.0%} by up to {settings['max_delay']:g} s")
+        return await admin_all("chaos", lambda b: settings)
+
+    async def storm_restart(broker_id):
+        """Restart a broker; once it answers, give it the network settings the others have."""
+        await restart(broker_id)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and await fetch_state(broker_id) is None:
+            await asyncio.sleep(0.2)
+        if storm_noise:
+            await admin(broker_id, "chaos", storm_noise)
+        await apply_cut_offs()
+
+    app.state.storm = storm = Storm(SimpleNamespace(
+        partitions=config.PARTITIONS,
+        states=fetch_states,
+        processes=lambda: processes.statuses() if processes is not None else None,
+        network_trouble=network_trouble,
+        producers=read_producers,
+        event=events.add,
+        network=network,
+        cut_off=cut_off,
+        one_way=lambda b, direction: one_way(b, OneWay(direction=direction)),
+        cut_link=lambda a, b: cut_link(Link(brokers=(a, b))),
+        reconnect=reconnect,
+        kill=kill,
+        restart=storm_restart,
+        heal=heal,
+    ))
 
     return app
 

@@ -105,6 +105,22 @@ def test_delay_is_set_on_every_broker(cluster):
     assert all(c["delay_rate"] == 0 for c in chaos_of(cluster).values())
 
 
+def test_chaos_test_needs_the_brokers_started_by_the_dashboard():
+    with TestClient(create_app(brokers={1: "http://127.0.0.1:1"})) as client:
+        assert client.get("/cluster").json()["storm"]["phase"] == "idle"
+        assert client.post("/chaos/storm/start").status_code == 409
+        assert client.post("/chaos/storm/stop").status_code == 409
+
+
+def test_chaos_test_starts_once_and_stops_on_request(processes):
+    brokers = {1: "http://127.0.0.1:1", 2: "http://127.0.0.1:2", 3: "http://127.0.0.1:3"}
+    with TestClient(create_app(brokers=brokers, processes=processes)) as client:
+        assert client.post("/chaos/storm/start").json()["phase"] == "chaos"
+        assert client.post("/chaos/storm/start").status_code == 409
+        assert client.post("/chaos/storm/stop").json()["phase"] == "stopped"
+        assert client.get("/cluster").json()["storm"]["result"].startswith("Stopped early")
+
+
 def test_cluster_reports_whether_each_process_runs(processes):
     with TestClient(create_app(brokers={1: "http://127.0.0.1:1", 2: "http://127.0.0.1:2", 3: "http://127.0.0.1:3"},
                                processes=processes)) as client:
@@ -203,3 +219,11 @@ def test_one_way_breaks_and_cut_links_set_each_brokers_side(cluster):
         assert client.post("/chaos/one-way/2", json={"direction": "sideways"}).status_code == 422
         client.post("/chaos/heal")
         assert links_of(cluster) == {1: ([], []), 2: ([], []), 3: ([], [])}
+
+
+def test_unknown_chaos_test_is_404(processes):
+    brokers = {1: "http://127.0.0.1:1", 2: "http://127.0.0.1:2", 3: "http://127.0.0.1:3"}
+    with TestClient(create_app(brokers=brokers, processes=processes)) as client:
+        assert client.post("/chaos/storm/start", json={"scenario": "meteor"}).status_code == 404
+        assert client.post("/chaos/storm/start", json={"scenario": "partitions"}).json()["title"] == "Shifting partitions"
+        client.post("/chaos/storm/stop")
