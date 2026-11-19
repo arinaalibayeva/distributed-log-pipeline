@@ -7,10 +7,10 @@ A small Kafka-style log pipeline in Python. Three fake services (`login`, `searc
 - Each service has its own partition: an append-only log with offsets.
 - Every partition is copied to all three brokers. A line is only acknowledged once 2 of the 3 brokers have it, so one broker can crash without losing acknowledged lines.
 - Each partition has one leader. If the leader stops sending heartbeats for about 2 seconds, another broker takes over with a higher epoch. A leader that can't reach the others steps down, so an old leader can't overwrite anything.
-- A crashed broker comes back empty and copies what it missed from the leader.
+- A crashed broker comes back empty and copies what it missed from the leader. Until it has caught up, it doesn't vote in takeovers, because it no longer holds the lines it had acknowledged before the crash.
 - Producers keep retrying until a line is acknowledged. Retries reuse the same `msg_id`, so a line is never stored twice.
 - The alert consumer prints an alert when one service logs 3 errors within 5 seconds. The archive consumer writes every line to a file.
-- A dashboard shows the whole cluster live and lets you cause failures with buttons.
+- A dashboard shows the whole cluster live and lets you cause failures with buttons, including two chaos tests that cause many of them at once.
 
 ## Running it
 
@@ -38,7 +38,38 @@ Things to try:
 - **Kill a leader.** Another broker takes over in about 2 seconds and the epoch goes up.
 - **Cut off a leader.** It steps down and the other two carry on. **Heal network** and it comes back as a follower.
 - **Drop 30%** of the messages between brokers. All copies still end up the same.
+- **Delay 30%** of the messages between brokers, by up to 60 seconds each. A message delayed longer than half a second looks lost to its sender, but still arrives later, sometimes from a leader that has since been replaced. Brokers ignore what is out of date.
 - **Kill one broker and cut off another.** No partition has a majority, so producers show lines waiting instead of losing them. Heal and restart, and they go through.
+
+## The chaos tests
+
+Each one breaks the cluster in many ways at once for about a minute, then checks that it recovers. Only one broker is ever fully cut off or down at a time, so a majority can always form somewhere.
+
+**Crash and rejoin** is about brokers losing their logs:
+
+| Time | What happens |
+|------|--------------|
+| 0 s  | Brokers start losing 20% of the messages they send each other and delaying 30%, by anything from 50 ms to 60 s |
+| 8 s  | The login leader is cut off |
+| 20 s | It is reconnected |
+| 26 s | The search leader is killed, losing its log |
+| 34 s | It is restarted empty |
+| 42 s | Another leader is cut off, while the restarted broker is still catching up |
+| 54 s | It is reconnected |
+| 64 s | The chaos stops: no more lost or delayed messages |
+
+**Shifting partitions** is about the network splitting in confusing ways while nobody crashes:
+
+| Time | What happens |
+|------|--------------|
+| 0 s  | Brokers start losing 15% of the messages they send each other and delaying 30%, by anything from 50 ms to 60 s |
+| 6 s  | The login leader goes deaf: what it sends gets through, but it hears nothing back. Its followers still hear its heartbeats while it sees no replies and steps down |
+| 18 s | It is restored, and the search leader is cut off. Producers can still reach it, and it must not acknowledge their lines |
+| 30 s | The cut-off broker can now reach one of the other two, but not the other |
+| 42 s | Flapping: four times, a random broker is cut off, made deaf, or made mute (it hears everything but nobody hears it) for a few seconds |
+| 58 s | The chaos stops |
+
+While a test runs, the panel charts how many lines behind its leader each broker's copy of each partition is, and the network bar counts lost, delayed and still-arriving messages. Delayed messages keep arriving for up to a minute after the chaos stops. The test then waits until the cluster is back to normal: every broker up and following the same leaders, every copy caught up, and no producer holding lines it couldn't send. Last, it checks that each leader has committed every line its producer was told is stored. It reports how long recovery took, or what was still wrong after 3 minutes.
 
 ## From the terminal
 
@@ -49,7 +80,11 @@ python scripts/chaos.py status
 python scripts/chaos.py kill 2        # or: restart 2
 python scripts/chaos.py cut-off 1
 python scripts/chaos.py drop 30%
+python scripts/chaos.py delay 30% 60  # delay 30% of messages by up to 60 s
 python scripts/chaos.py heal
+python scripts/chaos.py one-way 1 deaf   # broker 1 sends but hears nothing back (or: mute)
+python scripts/chaos.py storm         # the crash-and-rejoin chaos test; `storm stop` ends it early
+python scripts/chaos.py storm partitions  # the shifting-partitions chaos test
 ```
 
 `python scripts/watch.py` shows the cluster in a second terminal instead of the browser.
@@ -60,7 +95,7 @@ python scripts/chaos.py heal
 pytest
 ```
 
-The tests start three real brokers, cut them off from each other, drop messages and crash leaders while writing, then check that every acknowledged line is stored exactly once and all copies match.
+The tests start three real brokers, cut them off from each other, drop and delay messages and crash leaders while writing, then check that every acknowledged line is stored exactly once and all copies hold the same lines.
 
 ## Layout
 
@@ -68,7 +103,7 @@ The tests start three real brokers, cut them off from each other, drop messages 
 broker/      partition log, replication, leader takeover, failure injection, server
 producer/    fake service that sends log lines
 consumers/   alert and archive consumers
-dashboard/   the web page and its server (it also starts the brokers)
+dashboard/   the web page and its server (it also starts the brokers), and the chaos tests
 scripts/     start_cluster.sh, chaos.py, watch.py
 tests/       unit tests and tests against three real brokers
 ```
