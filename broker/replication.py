@@ -103,7 +103,7 @@ class Replicator:
             return False
         reply = response.json()
         self.node.record_reply(name, follower, message, reply["accepted"], reply["length"], time.monotonic(),
-                               incarnation=reply.get("incarnation"))
+                               incarnation=reply.get("incarnation"), caught_up=reply.get("caught_up"))
         self._report(name, follower, "ok")
         return reply["accepted"]
 

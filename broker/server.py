@@ -10,6 +10,7 @@ Endpoints:
     GET  /partitions/{name}/read        committed lines from an offset (leader only)
     POST /partitions/{name}/replicate   entries copied from the leader (followers only)
     POST /partitions/{name}/takeover    another broker asks to take over the partition
+    POST /partitions/{name}/lead-now    the leader asks this broker to take over at once (a handover)
     GET  /state                         summary of every partition, for the dashboard
     GET  /admin/chaos                   which messages to other brokers are being lost
     POST /admin/chaos                   lose or delay messages to other brokers (see chaos.py)
@@ -22,7 +23,9 @@ be reached, or this broker stopped leading) gets a 503, and the producer keeps
 the line and retries.
 """
 
+import asyncio
 import sys
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -33,7 +36,7 @@ from pydantic import BaseModel, Field
 
 from broker import config
 from broker.chaos import Chaos, ChaosTransport
-from broker.node import BrokerNode, NotFollowerError, NotLeaderError, UnknownPartitionError
+from broker.node import BrokerNode, NotFollowerError, NotLeaderError, TransferringError, UnknownPartitionError
 from broker.partition import ConflictError, StaleEpochError
 from broker.replication import Replicator
 from broker.takeover import Takeover
@@ -78,10 +81,16 @@ class TakeoverRequest(BaseModel):
     epoch: int = Field(ge=1)
     commit_index: int = Field(ge=-1)
     dry_run: bool = False
+    transfer: bool = False
+
+
+class LeadNowRequest(BaseModel):
+    leader: int
+    epoch: int = Field(ge=0)
 
 
 def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_timeout=1.0,
-               leader_timeout=1.5, stagger=0.5, transport=None, rejoining=False):
+               leader_timeout=1.5, stagger=0.5, transport=None, rejoining=False, handback_after=None):
     """Build the app for one broker.
 
     `brokers` maps every broker ID to its URL. `interval` and `batch` tune
@@ -91,10 +100,12 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
     quiet leader (see BrokerNode). `transport` replaces the HTTP transport
     used to reach other brokers, for tests; messages still pass through the
     chaos controls first. `rejoining` marks a broker that is coming back
-    after a crash (see BrokerNode).
+    after a crash (see BrokerNode). `handback_after` is how long
+    a partition's preferred broker must be caught up before leadership is
+    handed back to it (None never hands back).
     """
     node = BrokerNode(broker_id, list(brokers), leader_timeout=leader_timeout, stagger=stagger,
-                      rejoining=rejoining)
+                      rejoining=rejoining, handback_after=handback_after)
     chaos = Chaos()
     transport = ChaosTransport(chaos, brokers, inner=transport)
     replicator = Replicator(node, brokers, interval=interval, batch=batch, transport=transport)
@@ -148,7 +159,16 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
     async def append(name: str, line: LogLine):
         if line.service != name:
             raise HTTPException(status_code=400, detail=f"line is for {line.service}, not {name}")
-        offset = node.append(name, line.model_dump())
+        node.check_leader(name)
+        # During a handover, wait until it is done: then the client is sent
+        # to the new leader, or this broker carries on.
+        deadline = time.monotonic() + ack_timeout
+        while node.is_leader(name) and node.transfers[name] is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        try:
+            offset = node.append(name, line.model_dump())
+        except TransferringError:
+            return JSONResponse(status_code=503, content={"error": "handing_over", "partition": name})
         replicator.wake(name)
         if not await replicator.wait_committed(name, offset, line.msg_id, ack_timeout):
             return JSONResponse(
@@ -173,13 +193,21 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        return {"accepted": accepted, "length": length, "incarnation": node.incarnation}
+        return {"accepted": accepted, "length": length, "incarnation": node.incarnation,
+                "caught_up": node.caught_up[name]}
 
     @app.post("/partitions/{name}/takeover")
     async def takeover_request(name: str, request: TakeoverRequest):
         if request.candidate not in node.peers:
             raise HTTPException(status_code=400, detail=f"unknown broker {request.candidate}")
-        return node.grant(name, request.candidate, request.epoch, request.commit_index, request.dry_run)
+        return node.grant(name, request.candidate, request.epoch, request.commit_index, request.dry_run,
+                          transfer=request.transfer)
+
+    @app.post("/partitions/{name}/lead-now")
+    async def lead_now(name: str, request: LeadNowRequest):
+        if name not in node.partitions:
+            raise UnknownPartitionError(name)
+        return {"started": takeover.lead_now(name, request.leader, request.epoch)}
 
     @app.get("/state")
     async def state():
@@ -217,7 +245,8 @@ def main():
     port = config.port_of(broker_id)
     print(f"broker {broker_id} listening on port {port}" + (" (rejoining after a crash)" if rejoining else ""),
           flush=True)
-    uvicorn.run(create_app(broker_id, rejoining=rejoining), host="127.0.0.1", port=port, log_level="warning")
+    app = create_app(broker_id, rejoining=rejoining, handback_after=config.HANDBACK_AFTER)
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 
 if __name__ == "__main__":

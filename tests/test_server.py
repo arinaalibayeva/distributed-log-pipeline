@@ -69,7 +69,7 @@ def test_unacked_line_is_stored_once_and_not_readable(broker1):
 def test_follower_accepts_replicated_entries(broker2):
     reply = replicate(broker2, 0, [entry(0), entry(1)], commit_index=0).json()
     incarnation = reply.pop("incarnation")
-    assert reply == {"accepted": True, "length": 2}
+    assert reply == {"accepted": True, "length": 2, "caught_up": True}
     assert incarnation == broker2.get("/state").json()["incarnation"]  # the leader addresses its next messages to it
     login = broker2.get("/state").json()["partitions"]["login"]
     assert (login["role"], login["length"], login["commit_index"]) == ("follower", 2, 0)

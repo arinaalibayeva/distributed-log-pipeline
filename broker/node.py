@@ -38,6 +38,19 @@ the broker before it crashed and arrives late can't make a rejoining broker
 think it has caught up. If two brokers lose their copies before either has
 caught up, the partition waits for an operator rather than guess which
 lines it lost, like Kafka with unclean leader election turned off.
+
+Handing leadership back. After a takeover one broker can lead two
+partitions and do twice the work, and nothing would move a partition back
+when its first-choice broker returns. So a leader hands a partition back to
+the first broker in its preference order once that broker has been caught
+up and answering for `handback_after` seconds (like Kafka's preferred
+leader election). The leader stops accepting new lines, waits until the
+preferred broker has every line it has, then tells it to take over at once
+(like Raft's leadership transfer). That takeover goes through the usual
+vote: the only difference is that brokers agree although they heard from
+the leader recently, and the leader agrees too and steps down. If the
+preferred broker hasn't taken over within `leader_timeout`, the leader
+carries on and tries again later.
 """
 
 import secrets
@@ -65,6 +78,15 @@ class NotFollowerError(Exception):
         self.leader = leader
 
 
+class TransferringError(Exception):
+    """Raised for a new line while the leader is handing the partition to `target`."""
+
+    def __init__(self, partition, target):
+        super().__init__(f"handing {partition} over to broker {target}")
+        self.partition = partition
+        self.target = target
+
+
 class UnknownPartitionError(Exception):
     """Raised for a partition name that isn't part of the cluster."""
 
@@ -72,7 +94,7 @@ class UnknownPartitionError(Exception):
 class BrokerNode:
     def __init__(self, broker_id, broker_ids=tuple(config.BROKERS), partitions=config.PARTITIONS,
                  preference=config.PREFERENCE, leader_timeout=1.5, stagger=0.5, leaders=None, now=None,
-                 rejoining=False):
+                 rejoining=False, handback_after=None):
         """Create a broker's state.
 
         A broker starts out leading nothing and knowing no leader: leaders
@@ -81,6 +103,9 @@ class BrokerNode:
         `leaders` maps partitions to a starting leader, for tests.
         `rejoining` says the broker is coming back after a crash, having lost
         its log, so it must catch up before taking part in takeovers.
+        `handback_after` is how long the preferred leader of a partition must
+        be caught up before this broker hands the partition back to it (see
+        the module docstring); None never hands back.
         """
         self.id = broker_id
         self.incarnation = secrets.token_hex(4)
@@ -90,6 +115,7 @@ class BrokerNode:
         self.preference = preference
         self.leader_timeout = leader_timeout
         self.stagger = stagger
+        self.handback_after = handback_after
         self.leaders = {name: (leaders or {}).get(name) for name in partitions}
         # On the leader: how many of its entries each follower is known to
         # have, counting only entries the follower confirmed match its own.
@@ -100,6 +126,11 @@ class BrokerNode:
         # On the leader: when each follower last answered (time.monotonic()).
         started = _now(now)
         self.last_contact = {name: {peer: started for peer in self.peers} for name in self.follower_lengths}
+        # On the leader: since when each follower has been caught up after a
+        # crash and accepting messages without a break (None if it isn't).
+        self.healthy_since = {name: {peer: None for peer in self.peers} for name in self.follower_lengths}
+        # On the leader: (target broker, started) while handing a partition over.
+        self.transfers = {name: None for name in partitions}
         # On a follower: when it last heard from a leader, or agreed to a
         # takeover (None if never). The takeover timer counts from startup
         # until then.
@@ -123,9 +154,17 @@ class BrokerNode:
         Only the leader accepts lines. The line is not committed yet: that
         happens once a follower has it too (see record_follower). A retried
         line (same msg_id) gets its existing offset back instead of being
-        stored twice.
+        stored twice. While the partition is being handed over, new lines
+        raise TransferringError.
         """
-        return self._leader_partition(name).append(line)
+        partition = self._leader_partition(name)
+        if self.transfers[name] is not None:
+            raise TransferringError(name, self.transfers[name][0])
+        return partition.append(line)
+
+    def check_leader(self, name):
+        """Raise NotLeaderError unless this broker leads `name`."""
+        self._leader_partition(name)
 
     def read(self, name, offset=0, limit=100):
         """Return up to `limit` committed entries of `name`, from `offset` on."""
@@ -157,7 +196,8 @@ class BrokerNode:
             "length": len(partition),
         }
 
-    def record_reply(self, name, follower, message, accepted, length, now=None, incarnation=None):
+    def record_reply(self, name, follower, message, accepted, length, now=None, incarnation=None,
+                     caught_up=None):
         """Update what `follower` is known to have from its reply to `message`.
 
         If it accepted, it now matches the leader up to the end of the
@@ -165,13 +205,22 @@ class BrokerNode:
         follower asks the leader to resend from (never later than one entry
         before this message). A reply to a message sent in an earlier epoch
         is ignored, apart from the follower's `incarnation`, which the next
-        messages are addressed to. Returns True if the commit index moved.
+        messages are addressed to. `caught_up` is whether the follower has
+        caught up after a crash, which decides when leadership can be handed
+        back to it. Returns True if the commit index moved.
         """
         if incarnation is not None:
             self.peer_incarnations[follower] = incarnation
         if not self.is_leader(name) or message["epoch"] != self.partitions[name].epoch:
             return False
-        self.last_contact[name][follower] = _now(now)
+        now = _now(now)
+        self.last_contact[name][follower] = now
+        healthy = self.healthy_since[name]
+        if accepted and caught_up:
+            if healthy[follower] is None:
+                healthy[follower] = now
+        else:
+            healthy[follower] = None
         start = message["start"]
         if accepted:
             return self.record_follower(name, follower, start + len(message["entries"]))
@@ -287,7 +336,7 @@ class BrokerNode:
         """The epoch to ask for in the next takeover attempt."""
         return max(self.partitions[name].epoch, self.seen_epochs[name]) + 1
 
-    def grant(self, name, candidate, epoch, commit_index, dry_run=False, now=None):
+    def grant(self, name, candidate, epoch, commit_index, dry_run=False, now=None, transfer=False):
         """Answer `candidate`'s request to take over `name` with `epoch`.
 
         This broker refuses if it leads `name`, if it heard from a leader in
@@ -302,13 +351,20 @@ class BrokerNode:
         reply carries this broker's entries after `commit_index` (the
         candidate's commit index), for the candidate to take over if they
         are more up to date than its own.
+
+        `transfer` marks a takeover the leader asked for, to hand the
+        partition back (see the module docstring): then hearing from the
+        leader recently doesn't count, and the leader itself agrees if it is
+        handing the partition to `candidate`, stepping down first.
         """
         partition = self._partition(name)
         now = _now(now)
         heard = self.last_heard[name]
-        if self.is_leader(name):
+        handing_over = (transfer and self.is_leader(name) and self.transfers[name] is not None
+                        and self.transfers[name][0] == candidate)
+        if self.is_leader(name) and not handing_over:
             reason = "leader"
-        elif heard is not None and now - heard < self.leader_timeout:
+        elif heard is not None and now - heard < self.leader_timeout and not transfer:
             reason = "leader_alive"
         elif now - self.started < self.leader_timeout / 2:
             reason = "just_started"
@@ -320,8 +376,12 @@ class BrokerNode:
             reason = None
         if reason is not None or dry_run:
             return {"granted": reason is None, "epoch": partition.epoch, "reason": reason}
+        if handing_over:
+            self.step_down(name, now)
         partition.set_epoch(epoch)
-        self.leaders[name] = None
+        # Only `candidate` can win `epoch` once its handover was agreed to:
+        # the two brokers that make any majority have both voted for it.
+        self.leaders[name] = candidate if handing_over else None
         self.last_heard[name] = now
         return {
             "granted": True,
@@ -374,6 +434,7 @@ class BrokerNode:
         # where to resend from if it has less.
         self.follower_lengths[name] = {peer: partition.commit_index + 1 for peer in self.peers}
         self.last_contact[name] = {peer: now for peer in self.peers}
+        self.healthy_since[name] = {peer: None for peer in self.peers}
         return True
 
     def step_down(self, name, now=None, epoch=None):
@@ -391,7 +452,52 @@ class BrokerNode:
             self.leaders[name] = None
             del self.follower_lengths[name]
             del self.last_contact[name]
+            del self.healthy_since[name]
+        self.transfers[name] = None
         self.last_heard[name] = _now(now)
+
+    def handback_target(self, name, now=None):
+        """The broker to hand `name` back to now, or None.
+
+        That is the first broker in `name`'s preference order, if this broker
+        leads instead of it and it has been caught up and answering for
+        `handback_after` seconds.
+        """
+        preferred = self.preference[name][0]
+        if (self.handback_after is None or not self.is_leader(name) or preferred == self.id
+                or self.transfers[name] is not None):
+            return None
+        now = _now(now)
+        if now - self.last_contact[name][preferred] >= self.leader_timeout:
+            self.healthy_since[name][preferred] = None  # it went quiet: start counting again
+            return None
+        since = self.healthy_since[name][preferred]
+        return preferred if since is not None and now - since >= self.handback_after else None
+
+    def start_transfer(self, name, target, now=None):
+        """Stop accepting new lines for `name`, to hand it over to `target`."""
+        self.transfers[name] = (target, _now(now))
+
+    def end_transfer(self, name, now=None):
+        """Accept new lines again after a handover that didn't happen.
+
+        The target counts as healthy afresh, so the next try waits
+        `handback_after` again.
+        """
+        self.transfers[name] = None
+        if self.is_leader(name):
+            target = self.preference[name][0]
+            if self.healthy_since[name].get(target) is not None:
+                self.healthy_since[name][target] = _now(now)
+
+    def ready_to_lead_now(self, name, leader, epoch):
+        """Whether to take over `name` at once because its leader asked (a handover).
+
+        Only if the request comes from the leader this broker follows, in
+        the current epoch, and this broker has caught up after any crash.
+        """
+        return (not self.is_leader(name) and self.leaders[name] == leader
+                and self.partitions[name].epoch == epoch and self.caught_up[name])
 
     def lost_majority(self, name, now=None):
         """Return True if this leader hasn't reached a majority for `leader_timeout`."""
@@ -414,6 +520,8 @@ class BrokerNode:
                     "length": len(partition),
                     "commit_index": partition.commit_index,
                     "follower_lengths": self.follower_lengths.get(name),
+                    "preferred": self.preference[name][0],
+                    "handing_over_to": self.transfers[name][0] if self.transfers[name] else None,
                     "caught_up": self.caught_up[name],
                     "last_entries": partition.read_uncommitted(max(0, len(partition) - tail)),
                 }
