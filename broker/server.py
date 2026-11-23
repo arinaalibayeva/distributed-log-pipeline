@@ -21,11 +21,18 @@ the leader's ID (null while it knows no leader), so the client can retry
 there. An append that can't be committed in time (a majority of brokers can't
 be reached, or this broker stopped leading) gets a 503, and the producer keeps
 the line and retries.
+
+A broker can handle `capacity` lines a second (config.CAPACITY), one at a
+time, like a server with one disk to write to. Lines for every partition it
+leads share that capacity, so a broker that leads two partitions after a
+takeover serves each one more slowly, and producers fall behind until it
+hands one back (see "Handing leadership back" in node.py).
 """
 
 import asyncio
 import sys
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -89,8 +96,52 @@ class LeadNowRequest(BaseModel):
     epoch: int = Field(ge=0)
 
 
+class Workload:
+    """The work a broker does storing lines, limited to `capacity` lines a second.
+
+    Each line takes 1 / capacity seconds, and lines are handled one at a
+    time, so lines arriving faster than that wait their turn. Without a
+    capacity, lines take no time. It also counts lines handled over the last
+    `window` seconds, for the dashboard.
+    """
+
+    def __init__(self, capacity=None, window=5.0, clock=time.monotonic):
+        self.capacity = capacity
+        self.cost = 1 / capacity if capacity else 0.0
+        self.window = window
+        self.clock = clock
+        self.lock = asyncio.Lock()
+        self.handled = deque()  # when each recent line was handled
+        self.queued = 0  # lines waiting for their turn
+
+    async def handle(self):
+        """Do the work for one line."""
+        self.queued += 1
+        try:
+            async with self.lock:
+                if self.cost:
+                    await asyncio.sleep(self.cost)
+        finally:
+            self.queued -= 1
+        self.handled.append(self.clock())
+
+    def stats(self):
+        """Lines a second over the last `window`, the share of capacity used, and the queue."""
+        now = self.clock()
+        while self.handled and now - self.handled[0] > self.window:
+            self.handled.popleft()
+        rate = len(self.handled) / self.window
+        return {
+            "capacity": self.capacity,
+            "lines_per_s": round(rate, 1),
+            "busy": min(1.0, round(rate * self.cost, 2)) if self.capacity else None,
+            "queued": self.queued,
+        }
+
+
 def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_timeout=1.0,
-               leader_timeout=1.5, stagger=0.5, transport=None, rejoining=False, handback_after=None):
+               leader_timeout=1.5, stagger=0.5, transport=None, rejoining=False, capacity=None,
+               handback_after=None):
     """Build the app for one broker.
 
     `brokers` maps every broker ID to its URL. `interval` and `batch` tune
@@ -100,12 +151,14 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
     quiet leader (see BrokerNode). `transport` replaces the HTTP transport
     used to reach other brokers, for tests; messages still pass through the
     chaos controls first. `rejoining` marks a broker that is coming back
-    after a crash (see BrokerNode). `handback_after` is how long
+    after a crash (see BrokerNode). `capacity` is how many lines a second
+    the broker can store (None for no limit), and `handback_after` how long
     a partition's preferred broker must be caught up before leadership is
-    handed back to it (None never hands back).
+    handed back to it (None never hands back); the tests leave both off.
     """
     node = BrokerNode(broker_id, list(brokers), leader_timeout=leader_timeout, stagger=stagger,
                       rejoining=rejoining, handback_after=handback_after)
+    workload = Workload(capacity)
     chaos = Chaos()
     transport = ChaosTransport(chaos, brokers, inner=transport)
     replicator = Replicator(node, brokers, interval=interval, batch=batch, transport=transport)
@@ -160,6 +213,7 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
         if line.service != name:
             raise HTTPException(status_code=400, detail=f"line is for {line.service}, not {name}")
         node.check_leader(name)
+        await workload.handle()
         # During a handover, wait until it is done: then the client is sent
         # to the new leader, or this broker carries on.
         deadline = time.monotonic() + ack_timeout
@@ -211,7 +265,7 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
 
     @app.get("/state")
     async def state():
-        return {**node.state(), "chaos": chaos.settings(), "messages": chaos.stats}
+        return {**node.state(), "chaos": chaos.settings(), "messages": chaos.stats, "load": workload.stats()}
 
     @app.get("/admin/chaos")
     async def get_chaos():
@@ -245,7 +299,7 @@ def main():
     port = config.port_of(broker_id)
     print(f"broker {broker_id} listening on port {port}" + (" (rejoining after a crash)" if rejoining else ""),
           flush=True)
-    app = create_app(broker_id, rejoining=rejoining, handback_after=config.HANDBACK_AFTER)
+    app = create_app(broker_id, rejoining=rejoining, capacity=config.CAPACITY, handback_after=config.HANDBACK_AFTER)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

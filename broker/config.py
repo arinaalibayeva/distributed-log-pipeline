@@ -22,6 +22,11 @@ PREFERENCE = {
 
 PARTITIONS = list(PREFERENCE)
 
+# Lines a second one broker can store (see broker/server.py). Each producer
+# sends 5 a second, so a broker leading one partition is about 60% busy and
+# one leading two can't keep up.
+CAPACITY = 8
+
 # Seconds a partition's first-choice broker must be back and caught up
 # before leadership is handed back to it (see "Handing leadership back" in
 # broker/node.py), so a broker that keeps flapping doesn't get it back.

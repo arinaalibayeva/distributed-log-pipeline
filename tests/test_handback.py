@@ -1,11 +1,13 @@
-"""Tests for handing leadership back to a partition's first-choice broker."""
+"""Tests for handing leadership back to a partition's first-choice broker, and for broker capacity."""
 
+import asyncio
 import threading
 import time
 
 import pytest
 
 from broker.node import TransferringError
+from broker.server import Workload
 from conftest import LocalCluster, make_line, make_node, wait_until
 
 HANDBACK = 5.0
@@ -115,6 +117,31 @@ def test_only_the_current_leader_can_ask_for_a_handover():
     assert not n[1].ready_to_lead_now("login", 2, epoch + 1)  # not the current epoch
     n[1].caught_up["login"] = False
     assert not n[1].ready_to_lead_now("login", 2, epoch)
+
+
+# ----- Capacity -----
+
+def test_workload_handles_lines_one_at_a_time_at_its_capacity():
+    async def run():
+        workload = Workload(capacity=50)
+        start = time.monotonic()
+        await asyncio.gather(*(workload.handle() for _ in range(10)))
+        return time.monotonic() - start, workload.stats()
+
+    took, stats = asyncio.run(run())
+    assert took >= 10 / 50 * 0.95
+    assert stats["capacity"] == 50 and stats["lines_per_s"] == 2.0 and stats["queued"] == 0
+    assert stats["busy"] == pytest.approx(2.0 / 50)
+
+
+def test_workload_without_capacity_takes_no_time():
+    async def run():
+        workload = Workload()
+        await asyncio.gather(*(workload.handle() for _ in range(100)))
+        return workload.stats()
+
+    stats = asyncio.run(run())
+    assert stats["capacity"] is None and stats["busy"] is None and stats["lines_per_s"] == 20.0
 
 
 # ----- A real cluster -----
