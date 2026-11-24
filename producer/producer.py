@@ -4,6 +4,11 @@ Run one per service:
 
     python -m producer.producer login [--rate 5]
 
+The service makes `rate` lines a second whatever the cluster is doing, like
+a real service that keeps logging. If the brokers can't keep up (a leader
+is down, or leads two partitions and is too busy), lines pile up in a buffer
+and are sent once they can be.
+
 Each line gets a msg_id the moment it is created, and that ID is reused on
 every retry, so a line resent after a lost ack is stored only once. Lines wait
 in a buffer until a leader acks them, oldest first, so they reach the
@@ -88,14 +93,17 @@ class Producer:
     def add(self, lines):
         self.pending.extend(lines)
 
-    def flush(self):
+    def flush(self, budget=None, clock=time.monotonic):
         """Send buffered lines, oldest first, until the buffer is empty.
 
         Stops early and keeps the rest buffered if no leader can be reached,
-        so nothing is dropped. Returns True if the buffer was emptied.
+        so nothing is dropped, or after `budget` seconds, so the caller can
+        make new lines and report in the meantime. Returns False if no leader
+        could be reached, True otherwise.
         """
         path = f"/partitions/{self.service}/append"
-        while self.pending:
+        deadline = None if budget is None else clock() + budget
+        while self.pending and (deadline is None or clock() < deadline):
             try:
                 self.client.call(self.service, "POST", path, json=self.pending[0])
             except NoLeaderAvailable:
@@ -145,14 +153,20 @@ def main():
     producer = Producer(args.service, ClusterClient())
     files = ProducerFiles(args.dir, args.service)
     interval = 1.0 / args.rate
-    last_report = time.monotonic()
+    due = 0.0  # lines the service should have made by now but hasn't yet
+    last = last_report = time.monotonic()
     print(f"{args.service} producer sending {args.rate:g} lines/s", flush=True)
     try:
         while True:
             control = files.read_control()
+            now = time.monotonic()
             if not control["paused"]:
+                due += (now - last) * args.rate
+            last = now
+            while due >= 1:
                 producer.add(generator.next_lines())
-            flushed = producer.flush()
+                due -= 1
+            flushed = producer.flush(budget=1.0)
             files.write_status({
                 "service": args.service,
                 "acked": producer.acked,
@@ -168,7 +182,8 @@ def main():
                 print(f"{args.service}: acked {producer.acked}, buffered {len(producer.pending)}, "
                       f"leader guess broker {leader}", flush=True)
                 last_report = time.monotonic()
-            time.sleep(interval)
+            if not producer.pending:
+                time.sleep(interval)
     except KeyboardInterrupt:
         pass
 

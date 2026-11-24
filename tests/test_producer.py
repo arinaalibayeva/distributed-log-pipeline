@@ -95,6 +95,15 @@ def test_producer_finds_leader_from_wrong_guess(cluster):
     assert msg_ids(cluster, 3, "upload") == ["upload-0"]
 
 
+def test_flush_stops_after_its_time_budget_and_keeps_the_rest(cluster):
+    producer = Producer("login", cluster.client())
+    producer.add([make_line(n) for n in range(5)])
+    ticks = iter([0.0, 0.0, 0.5, 1.0, 1.5])  # the budget runs out after two lines
+    assert producer.flush(budget=1.0, clock=lambda: next(ticks)) is True
+    assert producer.acked == 2 and [line["msg_id"] for line in producer.pending] == ["login-2", "login-3", "login-4"]
+    assert producer.flush(budget=1.0) is True and not producer.pending
+
+
 def test_producer_files_share_status_and_commands(tmp_path):
     files = ProducerFiles(tmp_path, "login")
     assert files.read_control() == {"paused": False}
