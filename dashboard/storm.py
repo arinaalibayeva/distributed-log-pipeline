@@ -17,8 +17,8 @@ a minute):
 Only one broker is ever fully cut off or down at once, so a majority can
 always form somewhere. Then each test heals everything and watches until
 the cluster is back to normal: every broker up and following the same
-leaders, every copy caught up with its leader, and no producer holding
-lines it couldn't send. Messages delayed before the heal keep arriving for
+leaders, each partition led by its first-choice broker again, every copy
+caught up with its leader, and no producer holding lines it couldn't send. Messages delayed before the heal keep arriving for
 up to a minute after it, so the cluster has to get back to normal while
 they do. Finally it checks that every line a producer was told is stored
 is stored: each leader has committed at least as many lines as its
@@ -41,7 +41,10 @@ import time
 from dashboard.events import IN_SYNC, leader_of
 
 MAX_DELAY = 60.0  # seconds; the longest a message is held back
-RECOVERY_LIMIT = 180.0  # seconds after the heal to wait for the cluster to be back to normal
+# Seconds after the heal to wait for the cluster to be back to normal. Producers
+# keep making lines through the chaos, so most of this goes on sending the
+# hundreds of lines that piled up, with the spare capacity the brokers have.
+RECOVERY_LIMIT = 300.0
 NORMAL_FOR = 3  # looks in a row the cluster must look normal for
 SAMPLES = 400  # most lag samples kept (one a second)
 FLAP_ROUNDS = 4  # how many brokers the flapping step breaks, one after another
@@ -100,10 +103,12 @@ def lags(states, partitions):
     return result
 
 
-def problems(states, processes, network, producers, partitions):
+def problems(states, processes, network, producers, partitions, preference=None):
     """What keeps the cluster from being back to normal; empty when it is.
 
     `network` lists the parts of the network the dashboard still has broken.
+    With `preference` ({partition: broker IDs, first choice first}), each
+    partition must also be led by its first choice again.
     """
     found = []
     for b, state in states.items():
@@ -115,6 +120,8 @@ def problems(states, processes, network, producers, partitions):
         if leader is None:
             found.append(f"{name} has no leader")
             continue
+        if preference is not None and leader[0] != preference[name][0]:
+            found.append(f"{name} is led by broker {leader[0]}, not broker {preference[name][0]} yet")
         for b, state in states.items():
             if state is None:
                 continue
@@ -390,7 +397,8 @@ class Storm:
             # really lost some.
             producers = ops.producers()
             states = await ops.states()
-            issues = problems(states, ops.processes(), ops.network_trouble(), producers, ops.partitions)
+            issues = problems(states, ops.processes(), ops.network_trouble(), producers, ops.partitions,
+                              getattr(ops, "preference", None))
             good = good + 1 if not issues else 0
             waited = self.clock() - self.healed
             if good >= NORMAL_FOR:

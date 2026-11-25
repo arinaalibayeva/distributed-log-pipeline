@@ -416,6 +416,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
 
     app.state.storm = storm = Storm(SimpleNamespace(
         partitions=config.PARTITIONS,
+        preference=config.PREFERENCE,
         states=fetch_states,
         processes=lambda: processes.statuses() if processes is not None else None,
         network_trouble=network_trouble,

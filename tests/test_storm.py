@@ -213,3 +213,13 @@ def test_stopping_early_heals_and_restarts_the_killed_broker():
     assert storm.phase == "stopped"
     assert cluster.down == set()
     assert cluster.healed
+
+
+def test_problems_can_require_each_partition_back_with_its_first_choice():
+    running = {1: "running", 2: "running", 3: "running"}
+    preference = {"login": [1, 2, 3], "search": [2, 3, 1], "upload": [3, 1, 2]}
+    assert problems(healthy(), running, [], {}, PARTITIONS, preference) == []
+    stand_in = {"login": 2, "search": 2, "upload": 3}
+    states = {b: state({}, leaders=stand_in, me=b) for b in (1, 2, 3)}
+    assert problems(states, running, [], {}, PARTITIONS, preference) == ["login is led by broker 2, not broker 1 yet"]
+    assert problems(states, running, [], {}, PARTITIONS) == []  # without a preference, any leader will do
