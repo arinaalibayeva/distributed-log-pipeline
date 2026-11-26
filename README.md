@@ -7,8 +7,10 @@ A small Kafka-style log pipeline in Python. Three fake services (`login`, `searc
 - Each service has its own partition: an append-only log with offsets.
 - Every partition is copied to all three brokers. A line is only acknowledged once 2 of the 3 brokers have it, so one broker can crash without losing acknowledged lines.
 - Each partition has one leader. If the leader stops sending heartbeats for about 2 seconds, another broker takes over with a higher epoch. A leader that can't reach the others steps down, so an old leader can't overwrite anything.
+- Each partition has a first-choice leader (login on broker 1, search on 2, upload on 3). Once that broker is back and has been caught up for 5 seconds, the stand-in leader hands the partition back. It stops taking new lines, waits until the first choice has every line, then tells it to take over at once.
+- A broker can store 8 lines a second, one at a time. Each producer sends 5 a second, so a broker leading one partition is about 60% busy, and one leading two after a takeover can't keep up until it hands one back.
 - A crashed broker comes back empty and copies what it missed from the leader. Until it has caught up, it doesn't vote in takeovers, because it no longer holds the lines it had acknowledged before the crash.
-- Producers keep retrying until a line is acknowledged. Retries reuse the same `msg_id`, so a line is never stored twice.
+- Producers make their lines on a schedule, whatever the cluster is doing, and keep retrying until each one is acknowledged. Lines they can't send yet wait in a buffer. Retries reuse the same `msg_id`, so a line is never stored twice.
 - The alert consumer prints an alert when one service logs 3 errors within 5 seconds. The archive consumer writes every line to a file.
 - A dashboard shows the whole cluster live and lets you cause failures with buttons, including two chaos tests that cause many of them at once.
 
@@ -30,12 +32,12 @@ Alerts print in the terminal. Logs go to `data/logs/` and archived lines to `dat
 
 ## The dashboard
 
-Each cell is one broker's copy of a partition. The leader has a blue border and shows its latest lines. Followers show whether they are in sync or how many lines behind they are. On the right you can see the producers and a timeline of what happened.
+Each cell is one broker's copy of a partition. The leader has a blue border and shows its latest lines. Followers show whether they are in sync or how many lines behind they are. Each broker's header shows how many partitions it leads and how busy it is. On the right you can see the producers and a timeline of what happened.
 
 Things to try:
 
 - **Kill a follower.** The partition keeps going on the other two. **Restart** it and it catches up.
-- **Kill a leader.** Another broker takes over in about 2 seconds and the epoch goes up.
+- **Kill a leader.** Another broker takes over in about 2 seconds and the epoch goes up. That broker now leads two partitions: it runs at full capacity and both producers fall behind. **Restart** the killed broker and about 5 seconds after it has caught up, it gets its partition back and the backlogs clear.
 - **Cut off a leader.** It steps down and the other two carry on. **Heal network** and it comes back as a follower.
 - **Drop 30%** of the messages between brokers. All copies still end up the same.
 - **Delay 30%** of the messages between brokers, by up to 60 seconds each. A message delayed longer than half a second looks lost to its sender, but still arrives later, sometimes from a leader that has since been replaced. Brokers ignore what is out of date.
@@ -69,7 +71,7 @@ Each one breaks the cluster in many ways at once for about a minute, then checks
 | 42 s | Flapping: four times, a random broker is cut off, made deaf, or made mute (it hears everything but nobody hears it) for a few seconds |
 | 58 s | The chaos stops |
 
-While a test runs, the panel charts how many lines behind its leader each broker's copy of each partition is, and the network bar counts lost, delayed and still-arriving messages. Delayed messages keep arriving for up to a minute after the chaos stops. The test then waits until the cluster is back to normal: every broker up and following the same leaders, every copy caught up, and no producer holding lines it couldn't send. Last, it checks that each leader has committed every line its producer was told is stored. It reports how long recovery took, or what was still wrong after 3 minutes.
+While a test runs, the panel charts how many lines behind its leader each broker's copy of each partition is, and the network bar counts lost, delayed and still-arriving messages. Delayed messages keep arriving for up to a minute after the chaos stops. The test then waits until the cluster is back to normal: every broker up and following the same leaders, each partition led by its first-choice broker again, every copy caught up, and no producer holding lines it couldn't send. Producers keep making lines through the chaos, so they usually have a few hundred waiting at the end, and most of the recovery time (about 2 minutes) goes on sending those. Last, it checks that each leader has committed every line its producer was told is stored. It reports how long recovery took, or what was still wrong after 5 minutes.
 
 ## From the terminal
 
