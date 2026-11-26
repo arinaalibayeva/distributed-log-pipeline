@@ -30,17 +30,21 @@ def leader_of(states, name):
 
 
 class EventLog:
-    def __init__(self, partitions, limit=200, clock=time.time):
+    def __init__(self, partitions, limit=500, clock=time.time):
         self.partitions = list(partitions)
         self.events = deque(maxlen=limit)
+        self.next_id = 0
         self.clock = clock
         self.up = None  # broker ID -> answered on the last look; None before the first look
         self.leaders = {}  # partition -> (broker ID, epoch) on the last look
         self.behind = set()  # (partition, broker ID) copies that fell behind and haven't caught up
+        self.failed = {}  # (partition, broker ID) -> handovers that broker reported failing
 
     def add(self, kind, text):
         """Record an event. `kind` is "action", "down", "up", "leader" or "sync"."""
-        self.events.append({"time": self.clock(), "kind": kind, "text": text})
+        # The ID only goes up, so the page can merge what it already has with newer events.
+        self.next_id += 1
+        self.events.append({"id": self.next_id, "time": self.clock(), "kind": kind, "text": text})
 
     def recent(self, count=50):
         """The latest `count` events, newest first."""
@@ -68,11 +72,22 @@ class EventLog:
             key = leader[:2] if leader else None
             previous = self.leaders.get(name)
             if key != previous:
-                if key:
+                handover = key and previous and states[key[0]]["partitions"][name].get("by_handover")
+                if handover:
+                    self.add("leader", f"broker {previous[0]} handed {name} back to broker {key[0]} (epoch {key[1]})")
+                elif key:
                     self.add("leader", f"broker {key[0]} became {name} leader (epoch {key[1]})")
                 elif previous:
                     self.add("leader", f"{name} has no leader")
                 self.leaders[name] = key
+            for b, state in states.items():
+                failed = state["partitions"][name].get("failed_handovers", 0) if state else None
+                if failed is None:
+                    continue
+                if failed > self.failed.get((name, b), failed):
+                    self.add("down", f"broker {b} couldn't hand {name} back to broker "
+                                     f"{state['partitions'][name].get('preferred')}; it carries on leading")
+                self.failed[(name, b)] = failed
             if not leader:
                 continue
             for b, state in states.items():

@@ -104,7 +104,7 @@ class Takeover:
         granted = [r for r in replies if r["granted"]]
         if 1 + len(granted) < node.majority:
             return False
-        if not node.become_leader(name, epoch, commit_index, granted):
+        if not node.become_leader(name, epoch, commit_index, granted, handover=transfer):
             return False
         print(f"{name}: took over as leader (epoch {epoch})" + (", handed over" if transfer else ""), flush=True)
         self.replicator.wake(name)

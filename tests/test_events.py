@@ -93,6 +93,32 @@ def test_added_events_come_back_newest_first():
     log.add("action", "killed broker 1")
     log.add("leader", "broker 2 became login leader (epoch 2)")
     assert log.recent() == [
-        {"time": 2.0, "kind": "leader", "text": "broker 2 became login leader (epoch 2)"},
-        {"time": 1.0, "kind": "action", "text": "killed broker 1"},
+        {"id": 2, "time": 2.0, "kind": "leader", "text": "broker 2 became login leader (epoch 2)"},
+        {"id": 1, "time": 1.0, "kind": "action", "text": "killed broker 1"},
     ]
+
+
+def test_a_handback_is_told_apart_from_a_takeover():
+    log = EventLog(PARTITIONS)
+    states = healthy()
+    states[1]["partitions"]["login"] = copy("follower", 10)
+    states[2]["partitions"]["login"] = copy("leader", 10, epoch=2)  # broker 2 stands in for broker 1
+    log.observe(states)
+    states = healthy()
+    for b in (1, 2, 3):
+        states[b]["partitions"]["login"]["epoch"] = 3
+    states[1]["partitions"]["login"]["by_handover"] = True
+    log.observe(states)
+    assert texts(log)[-1] == "broker 2 handed login back to broker 1 (epoch 3)"
+
+
+def test_a_handover_that_didnt_happen_is_recorded():
+    log = EventLog(PARTITIONS)
+    states = healthy()
+    states[2]["partitions"]["login"].update(failed_handovers=0, preferred=1)
+    log.observe(states)
+    states[2]["partitions"]["login"]["failed_handovers"] = 1
+    log.observe(states)
+    assert texts(log)[-1] == "broker 2 couldn't hand login back to broker 1; it carries on leading"
+    log.observe(states)
+    assert texts(log).count("broker 2 couldn't hand login back to broker 1; it carries on leading") == 1

@@ -131,6 +131,10 @@ class BrokerNode:
         self.healthy_since = {name: {peer: None for peer in self.peers} for name in self.follower_lengths}
         # On the leader: (target broker, started) while handing a partition over.
         self.transfers = {name: None for name in partitions}
+        # For the dashboard: whether this broker got its partitions by a
+        # handover, and how many of its handovers didn't happen.
+        self.by_handover = {name: False for name in partitions}
+        self.failed_handovers = {name: 0 for name in partitions}
         # On a follower: when it last heard from a leader, or agreed to a
         # takeover (None if never). The takeover timer counts from startup
         # until then.
@@ -407,7 +411,7 @@ class BrokerNode:
         self.last_heard[name] = _now(now)
         return True
 
-    def become_leader(self, name, epoch, commit_index, replies, now=None):
+    def become_leader(self, name, epoch, commit_index, replies, now=None, handover=False):
         """Finish taking over `name`, using the replies of agreeing brokers.
 
         `commit_index` is the one this broker sent with its request (each
@@ -415,6 +419,7 @@ class BrokerNode:
         of this broker and the replies, commits whatever any of them had
         committed, and marks the rest with `epoch`. Returns False, changing
         nothing, if another broker has taken over in the meantime.
+        `handover` says the old leader asked for this takeover.
         """
         partition = self.partitions[name]
         if partition.epoch != epoch or self.leaders[name] is not None or partition.commit_index != commit_index:
@@ -429,6 +434,7 @@ class BrokerNode:
 
         now = _now(now)
         self.leaders[name] = self.id
+        self.by_handover[name] = handover
         # A follower's copy is only known to match up to the committed lines;
         # the first message checks from there and the follower answers with
         # where to resend from if it has less.
@@ -486,6 +492,7 @@ class BrokerNode:
         """
         self.transfers[name] = None
         if self.is_leader(name):
+            self.failed_handovers[name] += 1
             target = self.preference[name][0]
             if self.healthy_since[name].get(target) is not None:
                 self.healthy_since[name][target] = _now(now)
@@ -522,6 +529,8 @@ class BrokerNode:
                     "follower_lengths": self.follower_lengths.get(name),
                     "preferred": self.preference[name][0],
                     "handing_over_to": self.transfers[name][0] if self.transfers[name] else None,
+                    "by_handover": self.by_handover[name],
+                    "failed_handovers": self.failed_handovers[name],
                     "caught_up": self.caught_up[name],
                     "last_entries": partition.read_uncommitted(max(0, len(partition) - tail)),
                 }
