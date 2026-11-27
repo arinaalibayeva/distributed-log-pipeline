@@ -18,7 +18,8 @@ them commands the same way.
 Endpoints:
     GET  /                      the page (dashboard/index.html)
     GET  /cluster               everything the page shows: every broker's /state (null if it doesn't
-                                answer), whether its process runs, the producers, recent events
+                                answer), whether its process runs, the producers, the latest events
+    GET  /events                every event the timeline still holds (up to 500), newest first
     POST /brokers/{id}/kill     kill a broker's process
     POST /brokers/{id}/restart  start a broker again (it comes back empty, and rejoins)
     POST /chaos/cut-off/{id}    lose every message between that broker and the others
@@ -53,13 +54,14 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 from broker import config
-from dashboard.events import IN_SYNC, EventLog
-from dashboard.storm import SCENARIOS, Storm
+from dashboard.events import IN_SYNC, EventLog, leader_of
+from dashboard.storm import SCENARIOS, Storm, archive_problems
 from producer.producer import ProducerFiles
 
 PAGE = Path(__file__).with_name("index.html")
 PORT = 8000
 STALE = 3.0  # seconds after which a producer's status counts as out of date
+ARCHIVE_CATCH_UP = 20.0  # seconds the chaos test gives the archive to catch up before checking it
 
 
 def broker_command(broker_id):
@@ -145,6 +147,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
     `watch_every` seconds.
     """
     producer_dir = Path(data_dir) / "producers"
+    archive_dir = Path(data_dir) / "archive"
 
     @asynccontextmanager
     async def lifespan(app):
@@ -229,6 +232,10 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
     @app.get("/")
     async def page():
         return FileResponse(PAGE)
+
+    @app.get("/events")
+    async def all_events():
+        return events.recent(events.events.maxlen)
 
     @app.get("/cluster")
     async def cluster():
@@ -414,6 +421,56 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
             await admin(broker_id, "chaos", storm_noise)
         await apply_cut_offs()
 
+    def read_archive(name):
+        """The entries in a partition's archive file, in file order."""
+        path = archive_dir / f"{name}.jsonl"
+        if not path.exists():
+            return []
+        with path.open() as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    async def read_committed(broker_id, name, count):
+        """The msg_ids of the first `count` committed lines of `name`, read from its leader."""
+        msg_ids = []
+        while len(msg_ids) < count:
+            response = await app.state.http.get(f"{brokers[broker_id]}/partitions/{name}/read",
+                                                params={"offset": len(msg_ids), "limit": 1000})
+            entries = response.json()["entries"]
+            if not entries:
+                break
+            msg_ids += [entry["line"]["msg_id"] for entry in entries]
+        return msg_ids[:count]
+
+    async def check_archive():
+        """What's wrong with the archive compared with the cluster; None if there is no archive.
+
+        Gives the archive consumer up to ARCHIVE_CATCH_UP seconds to write
+        every line the leaders have committed now, then compares each file
+        line by line with its leader's log.
+        """
+        if not archive_dir.exists():
+            return None
+        states = await fetch_states()
+        leaders = {name: leader_of(states, name) for name in config.PARTITIONS}
+        if any(leader is None for leader in leaders.values()):
+            return ["a partition has no leader to compare the archive with"]
+        target = {name: states[leader[0]]["partitions"][name]["commit_index"] + 1
+                  for name, leader in leaders.items()}
+        deadline = time.monotonic() + ARCHIVE_CATCH_UP
+        while True:
+            archived = {name: await asyncio.to_thread(read_archive, name) for name in config.PARTITIONS}
+            if all(len(archived[n]) >= target[n] for n in target) or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        found = []
+        try:
+            for name, leader in leaders.items():
+                committed = await read_committed(leader[0], name, max(target[name], len(archived[name])))
+                found += archive_problems(name, archived[name], committed)
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            return [f"couldn't read the cluster to compare the archive with: {exc!r}"]
+        return found
+
     app.state.storm = storm = Storm(SimpleNamespace(
         partitions=config.PARTITIONS,
         preference=config.PREFERENCE,
@@ -430,6 +487,7 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         kill=kill,
         restart=storm_restart,
         heal=heal,
+        check_archive=check_archive,
     ))
 
     return app

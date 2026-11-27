@@ -175,6 +175,16 @@ def test_pause_and_resume_write_the_producers_command_file(tmp_path):
     assert ProducerFiles(tmp_path / "producers", "login").read_control() == {"paused": False}
 
 
+def test_events_endpoint_has_more_than_the_latest_30(tmp_path):
+    with TestClient(create_app(brokers={}, data_dir=tmp_path)) as client:
+        for _ in range(40):
+            client.post("/producers/login/pause")
+        assert len(client.get("/cluster").json()["events"]) == 30
+        events = client.get("/events").json()
+        assert len(events) == 40
+        assert [e["id"] for e in events] == list(range(40, 0, -1))  # newest first, IDs only go up
+
+
 def test_button_presses_show_in_the_timeline(cluster, tmp_path):
     with TestClient(create_app(brokers=cluster.brokers, data_dir=tmp_path)) as client:
         client.post("/chaos/cut-off/2")
@@ -227,3 +237,24 @@ def test_unknown_chaos_test_is_404(processes):
         assert client.post("/chaos/storm/start", json={"scenario": "meteor"}).status_code == 404
         assert client.post("/chaos/storm/start", json={"scenario": "partitions"}).json()["title"] == "Shifting partitions"
         client.post("/chaos/storm/stop")
+
+
+def test_archive_check_compares_the_archive_files_with_the_cluster(cluster, tmp_path):
+    from consumers.archive import Archive
+    from producer.producer import Producer
+
+    producer = Producer("login", cluster.client())
+    producer.add([make_line(n) for n in range(5)])
+    assert producer.flush() is True
+    with TestClient(create_app(brokers=cluster.brokers, data_dir=tmp_path)) as client:
+        check = client.app.state.storm.ops.check_archive
+        assert client.portal.call(check) is None  # no archive yet
+        archive = Archive(cluster.client(), tmp_path / "archive")
+        def archived_all():
+            archive.poll()
+            return archive.consumer.offsets["login"] == 5
+        wait_until(archived_all, message="the archive to read every line")
+        assert client.portal.call(check) == []
+        with archive.path("login").open("a") as f:  # the same line written again
+            f.write(archive.path("login").read_text().splitlines()[-1] + "\n")
+        assert client.portal.call(check) == ["the login archive has offset 4 where offset 5 belongs"]

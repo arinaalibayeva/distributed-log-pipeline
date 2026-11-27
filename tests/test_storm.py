@@ -4,7 +4,7 @@ import asyncio
 import random
 from types import SimpleNamespace
 
-from dashboard.storm import SCENARIOS, Storm, lags, lost_lines, problems
+from dashboard.storm import SCENARIOS, Storm, archive_problems, lags, lost_lines, problems
 
 PARTITIONS = ["login", "search", "upload"]
 LEADERS = {"login": 1, "search": 2, "upload": 3}
@@ -223,3 +223,53 @@ def test_problems_can_require_each_partition_back_with_its_first_choice():
     states = {b: state({}, leaders=stand_in, me=b) for b in (1, 2, 3)}
     assert problems(states, running, [], {}, PARTITIONS, preference) == ["login is led by broker 2, not broker 1 yet"]
     assert problems(states, running, [], {}, PARTITIONS) == []  # without a preference, any leader will do
+
+
+def test_view_lists_what_recovery_still_waits_for_only_while_recovering():
+    storm = Storm(FakeCluster().ops())
+    storm.issues = ["the login producer has 40 lines waiting"]
+    storm.phase = "recovering"
+    assert storm.view()["issues"] == ["the login producer has 40 lines waiting"]
+    storm.phase = "normal"
+    assert storm.view()["issues"] == []
+
+
+def archived(*msg_ids, offsets=None):
+    offsets = offsets or range(len(msg_ids))
+    return [{"offset": o, "line": {"msg_id": m}} for o, m in zip(offsets, msg_ids)]
+
+
+def test_archive_problems_finds_gaps_repeats_wrong_lines_and_missing_lines():
+    assert archive_problems("login", archived("a", "b", "c"), ["a", "b", "c"]) == []
+    assert archive_problems("login", archived("a", "b", "c", "d"), ["a", "b", "c"]) == []  # committed since the read
+    assert archive_problems("login", archived("a", "c", offsets=[0, 2]), ["a", "b", "c"]) == [
+        "the login archive has offset 2 where offset 1 belongs",
+        "the login archive is missing 1 committed lines",
+    ]
+    assert archive_problems("login", archived("a", "a"), ["a", "b"]) == ["the login archive holds line a twice"]
+    assert archive_problems("login", archived("a", "x"), ["a", "b"]) == [
+        "the login archive has a different line at offset 1 than the cluster"]
+    assert archive_problems("login", archived("a"), ["a", "b", "c"]) == ["the login archive is missing 2 committed lines"]
+
+
+def run_with_archive(result):
+    cluster = FakeCluster(acked={"login": 10})
+    ops = cluster.ops()
+
+    async def check_archive():
+        return result
+
+    ops.check_archive = check_archive
+    storm = Storm(ops, scenarios=FAST, check_every=0.01)
+    run(storm, "crashes", lambda s: s.phase in ("normal", "not_recovered"))
+    return storm
+
+
+def test_chaos_test_passes_only_if_the_archive_matches_the_cluster():
+    storm = run_with_archive([])
+    assert storm.phase == "normal" and storm.result.endswith("all 10 acknowledged lines are stored, and archived exactly once")
+    storm = run_with_archive(["the login archive holds line a twice"])
+    assert storm.phase == "not_recovered"
+    assert storm.result == "The archive doesn't match the cluster: the login archive holds line a twice"
+    storm = run_with_archive(None)  # no archive consumer running: nothing to check
+    assert storm.phase == "normal" and "archived" not in storm.result

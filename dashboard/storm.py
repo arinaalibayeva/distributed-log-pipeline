@@ -22,7 +22,9 @@ caught up with its leader, and no producer holding lines it couldn't send. Messa
 up to a minute after it, so the cluster has to get back to normal while
 they do. Finally it checks that every line a producer was told is stored
 is stored: each leader has committed at least as many lines as its
-producer has had acknowledged.
+producer has had acknowledged. If the archive consumer is running, it also
+checks that the archive files hold every committed line exactly once, in
+order, so nothing is lost or doubled on the way from producer to archive.
 
 Throughout, it records how many lines behind its leader each copy of each
 partition is, once a second, for the dashboard's chart.
@@ -157,6 +159,33 @@ def lost_lines(states, producers, partitions):
     return lost
 
 
+def archive_problems(name, archived, committed):
+    """What's wrong with one partition's archive file; empty when nothing is.
+
+    `archived` is the file's entries in file order; `committed` is the
+    msg_ids the leader has committed, offset 0 first. The file must hold
+    offsets 0, 1, 2, ... with no gaps or repeats, each the line the cluster
+    committed there, and must have caught up with `committed`.
+    """
+    found = []
+    seen = set()
+    for i, entry in enumerate(archived):
+        msg_id = entry["line"]["msg_id"]
+        if entry["offset"] != i:
+            found.append(f"the {name} archive has offset {entry['offset']} where offset {i} belongs")
+            break
+        if msg_id in seen:
+            found.append(f"the {name} archive holds line {msg_id} twice")
+            break
+        seen.add(msg_id)
+        if i < len(committed) and committed[i] != msg_id:
+            found.append(f"the {name} archive has a different line at offset {i} than the cluster")
+            break
+    if len(archived) < len(committed):
+        found.append(f"the {name} archive is missing {len(committed) - len(archived)} committed lines")
+    return found
+
+
 class Storm:
     def __init__(self, ops, scenarios=SCENARIOS, recovery_limit=RECOVERY_LIMIT, check_every=1.0,
                  clock=time.time, rng=None):
@@ -174,6 +203,7 @@ class Storm:
         self.started = self.healed = self.finished = None
         self.steps = []
         self.result = None
+        self.issues = []  # what still keeps the cluster from being back to normal, while recovering
         self.samples = []
         self.peak = {}
         self.killed = None  # the broker it killed, until it restarts it
@@ -193,6 +223,7 @@ class Storm:
         self.phase = "chaos"
         self.started = self.clock()
         self.healed = self.finished = self.result = None
+        self.issues = []
         self.steps = [{"at": at, "plan": text, "did": None, "time": None} for at, _, text in self.plan]
         self.samples = []
         self.peak = {}
@@ -245,6 +276,7 @@ class Storm:
             "finished": self.finished,
             "steps": self.steps,
             "result": self.result,
+            "issues": self.issues if self.phase == "recovering" else [],
             "samples": self.samples,
             "peak": self.peak,
             "recovery_limit": self.recovery_limit,
@@ -399,6 +431,7 @@ class Storm:
             states = await ops.states()
             issues = problems(states, ops.processes(), ops.network_trouble(), producers, ops.partitions,
                               getattr(ops, "preference", None))
+            self.issues = issues
             good = good + 1 if not issues else 0
             waited = self.clock() - self.healed
             if good >= NORMAL_FOR:
@@ -410,6 +443,13 @@ class Storm:
                         f"{name} acknowledged {acked} but stored {stored}" for name, (acked, stored) in lost.items())
                     ops.event("down", f"chaos test failed: {self.result[0].lower()}{self.result[1:]}")
                     return
+                check_archive = getattr(ops, "check_archive", None)
+                archive = await check_archive() if check_archive else None
+                if archive:
+                    self.phase = "not_recovered"
+                    self.result = "The archive doesn't match the cluster: " + "; ".join(archive[:3])
+                    ops.event("down", f"chaos test failed: {self.result[0].lower()}{self.result[1:]}")
+                    return
                 late = sum((s or {}).get("messages", {}).get("late_in_flight", 0) for s in states.values())
                 self.phase = "normal"
                 self.result = f"Back to normal {waited:.0f} s after the chaos stopped"
@@ -418,6 +458,8 @@ class Storm:
                 acked = sum(p["acked"] for p in producers.values() if p and not p.get("stale"))
                 if acked:
                     self.result += f"; all {acked:,} acknowledged lines are stored"
+                if archive == []:
+                    self.result += ", and archived exactly once"
                 ops.event("sync", f"chaos test passed: {self.result[0].lower()}{self.result[1:]}")
                 return
             if waited > self.recovery_limit:
