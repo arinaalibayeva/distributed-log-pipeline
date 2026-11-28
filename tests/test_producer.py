@@ -1,5 +1,8 @@
 import json
 import random
+import time
+
+import pytest
 
 from conftest import make_line, wait_until
 from producer.producer import LineGenerator, Producer, ProducerFiles
@@ -102,6 +105,17 @@ def test_flush_stops_after_its_time_budget_and_keeps_the_rest(cluster):
     assert producer.flush(budget=1.0, clock=lambda: next(ticks)) is True
     assert producer.acked == 2 and [line["msg_id"] for line in producer.pending] == ["login-2", "login-3", "login-4"]
     assert producer.flush(budget=1.0) is True and not producer.pending
+
+
+def test_producer_reports_its_send_rate_and_how_old_its_oldest_waiting_line_is(cluster):
+    producer = Producer("login", cluster.client())
+    assert producer.oldest_waiting() == 0.0
+    producer.add([make_line(n, ts=100.0 + n) for n in range(3)])
+    assert producer.oldest_waiting(now=112.0) == 12.0
+    producer.flush()
+    assert producer.oldest_waiting() == 0.0
+    assert producer.sent_per_second(window=5.0) == pytest.approx(3 / 5)
+    assert producer.sent_per_second(window=5.0, now=time.monotonic() + 10) == 0.0
 
 
 def test_producer_files_share_status_and_commands(tmp_path):

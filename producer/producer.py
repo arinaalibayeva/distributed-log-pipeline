@@ -89,6 +89,7 @@ class Producer:
         self.client = client
         self.pending = deque()
         self.acked = 0
+        self.acked_at = deque()  # when each recent line was acked (time.monotonic())
 
     def add(self, lines):
         self.pending.extend(lines)
@@ -110,7 +111,21 @@ class Producer:
                 return False
             self.pending.popleft()
             self.acked += 1
+            self.acked_at.append(time.monotonic())
         return True
+
+    def sent_per_second(self, window=5.0, now=None):
+        """Lines acked a second over the last `window` seconds."""
+        now = time.monotonic() if now is None else now
+        while self.acked_at and now - self.acked_at[0] > window:
+            self.acked_at.popleft()
+        return len(self.acked_at) / window
+
+    def oldest_waiting(self, now=None):
+        """How many seconds ago the oldest buffered line was made, or 0 if none is."""
+        if not self.pending:
+            return 0.0
+        return max(0.0, (time.time() if now is None else now) - self.pending[0]["ts"])
 
 
 class ProducerFiles:
@@ -171,6 +186,8 @@ def main():
                 "service": args.service,
                 "acked": producer.acked,
                 "waiting": len(producer.pending),
+                "sent_per_s": round(producer.sent_per_second(), 1),
+                "oldest_waiting_s": round(producer.oldest_waiting(), 1),
                 "leader": producer.client.leader[args.service],
                 "paused": control["paused"],
                 "rate": args.rate,
