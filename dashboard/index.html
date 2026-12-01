@@ -134,6 +134,8 @@
   .storm .result { font-weight: 600; }
   .storm .result.normal { color: var(--ok); } .storm .result.not_recovered { color: var(--bad); }
   .storm .result.chaos, .storm .result.recovering { color: var(--warn); }
+  .storm .issues { font-size: 13px; color: var(--muted); }
+  .storm .issues b { color: var(--text); font-weight: 600; }
   .storm .body { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; }
   .steps { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
   .steps .step { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 6px; color: var(--muted); }
@@ -205,10 +207,12 @@
     <div class="bar-row">
       <span class="label" id="storm-title">Chaos tests</span>
       <span class="muted" id="storm-about">About a minute of lost and delayed messages (some by a minute) plus either
-        crashes or a shifting network, then a check that everything returns to normal.</span>
+        crashes or a shifting network, then a check that everything returns to normal. That takes about 2 minutes,
+        mostly producers sending the lines that piled up.</span>
       <span class="result" id="storm-result"></span>
       <span class="buttons" id="storm-buttons"></span>
     </div>
+    <div class="issues" id="storm-issues" hidden></div>
     <div class="body" id="storm-body" hidden>
       <div class="steps" id="storm-steps"></div>
       <div>
@@ -252,6 +256,8 @@ const DELAY_RATES = [0, 0.1, 0.3];
 const MAX_DELAY = 60;
 const BROKER_COLORS = { 1: "var(--b1)", 2: "var(--b2)", 3: "var(--b3)" };
 const FLASH_MS = 4000;
+const OVERLOADED = 0.9;  // a broker this busy (share of its capacity) counts as overloaded
+const BACKLOG = 10;  // a producer with this many lines waiting counts as falling behind
 // Headers, producer rows and controls are built once and updated in place:
 // rebuilding a button every second would drop clicks that land during a redraw.
 const headers = {};
@@ -459,7 +465,7 @@ function linesOf(copy, count) {
   return lines;
 }
 
-function copyCell(copy, status, leader, isLeader, flashing, inSync) {
+function copyCell(copy, status, leader, isLeader, flashing, inSync, firstChoice) {
   if (!copy) {
     const cell = el("div", "panel cell isdown");
     cell.append(el("div", "state", status));
@@ -469,7 +475,7 @@ function copyCell(copy, status, leader, isLeader, flashing, inSync) {
   if (isLeader) {
     const cell = el("div", "panel cell leader" + (flashing ? " flash" : ""));
     const handing = copy.handing_over_to;
-    cell.append(el("div", "role", "★ leader"),
+    cell.append(el("div", "role", "★ leader" + (firstChoice ? " · first choice" : "")),
                 el("div", "state", handing ? `handing over to broker ${handing}…` : "receiving lines"));
     if (!handing && copy.preferred && copy.preferred !== copy.leader) {
       cell.append(el("div", "standin", `standing in for broker ${copy.preferred}: hands back once it has caught up`));
@@ -481,7 +487,7 @@ function copyCell(copy, status, leader, isLeader, flashing, inSync) {
   const synced = leader && behind <= inSync;
   const cell = el("div", "panel cell " + (synced ? "synced" : leader ? "behind" : ""));
   cell.title = details;
-  cell.append(el("div", "role", "follower"));
+  cell.append(el("div", "role", "follower" + (firstChoice ? " · first choice" : "")));
   if (!leader) {
     cell.append(el("div", "state", "waiting for a leader"));
   } else if (synced) {
@@ -512,8 +518,9 @@ function renderCluster(data, ids, leaders) {
     cells.push(row);
     for (const id of ids) {
       const state = data.brokers[id];
-      cells.push(copyCell(state && state.partitions[name], brokerStatus(id, data), leader,
-                          leader && leader.id === id, flashing, data.in_sync));
+      const copy = state && state.partitions[name];
+      cells.push(copyCell(copy, brokerStatus(id, data), leader, leader && leader.id === id, flashing, data.in_sync,
+                          !!copy && copy.preferred === Number(id)));
     }
   }
   rows.replaceChildren(...cells);
@@ -575,8 +582,11 @@ function renderProducers(data) {
       row.stats.textContent = "not running";
       row.where.textContent = "";
     } else {
-      row.stats.replaceChildren(el("div", "num", `${number(status.acked)} acked`),
-        status.waiting > 0 ? el("div", "waiting num", `${number(status.waiting)} waiting to retry`)
+      const sent = status.sent_per_s !== undefined
+        ? ` · ${status.sent_per_s.toFixed(1)}/s of ${status.rate}/s` : "";
+      const oldest = status.oldest_waiting_s >= 1 ? ` · oldest ${Math.round(status.oldest_waiting_s)} s old` : "";
+      row.stats.replaceChildren(el("div", "num", `${number(status.acked)} acked${sent}`),
+        status.waiting > 0 ? el("div", "waiting num", `${number(status.waiting)} waiting${oldest}`)
                            : el("div", "muted", "nothing waiting"));
       row.where.textContent = status.paused ? "paused: not making new lines" : `sending to broker ${status.leader}`;
     }
@@ -631,6 +641,15 @@ function renderStorm(data, ids) {
     result.textContent = `${RESULT_TEXT[storm.phase]} (${since})`;
   } else {
     result.textContent = (storm.phase === "normal" ? "✓ " : storm.phase === "not_recovered" ? "✗ " : "") + storm.result;
+  }
+  // While recovering, what the test is still waiting for.
+  const issues = document.getElementById("storm-issues");
+  const waitingFor = storm.issues || [];
+  issues.hidden = !waitingFor.length;
+  if (waitingFor.length) {
+    const shown = waitingFor.slice(0, 4).join(" · ");
+    const more = waitingFor.length > 4 ? ` · and ${waitingFor.length - 4} more` : "";
+    issues.replaceChildren(el("b", "", "Still waiting for: "), `${shown}${more}`);
   }
   const body = document.getElementById("storm-body");
   body.hidden = storm.phase === "idle";
@@ -777,8 +796,34 @@ function showTip(chart) {
 
 // ----- Timeline -----
 
+// Every event seen since the page opened, by ID, so a busy chaos test doesn't
+// push its first steps out of the timeline. /cluster sends only the latest.
+const seenEvents = new Map();
+const KEEP_EVENTS = 500;
+
+function mergeEvents(events) {
+  for (const event of events) {
+    const known = seenEvents.get(event.id);
+    // The same ID with a different time: the dashboard restarted and counts afresh.
+    if (known && known.time !== event.time) seenEvents.clear();
+    seenEvents.set(event.id, event);
+  }
+  const ids = [...seenEvents.keys()].sort((a, b) => a - b);
+  for (const id of ids.slice(0, Math.max(0, ids.length - KEEP_EVENTS))) seenEvents.delete(id);
+}
+
+async function loadAllEvents() {
+  try {
+    mergeEvents(await (await fetch("/events")).json());
+  } catch (error) {
+    // Only the latest events then; refresh() reports the dashboard being unreachable.
+  }
+}
+
 function renderEvents(data) {
-  const items = data.events.map(event => {
+  mergeEvents(data.events);
+  const all = [...seenEvents.values()].sort((a, b) => b.id - a.id);
+  const items = all.map(event => {
     const item = el("div", "item");
     item.append(el("span", "when", clock(event.time)), el("span", `kind-${event.kind}`, event.text));
     return item;
@@ -802,6 +847,24 @@ function render(data) {
   const leaderless = data.partitions.filter(name => !leaders[name]);
   if (down.length) trouble.unshift(`broker ${down.join(", ")} down`);
   if (leaderless.length) trouble.unshift(`${leaderless.join(", ")} without a leader`);
+  // Slower trouble: a broker at full capacity, a partition led by a stand-in,
+  // a producer falling behind.
+  for (const id of ids) {
+    const load = data.brokers[id] && data.brokers[id].load;
+    if (load && load.capacity && load.busy >= OVERLOADED) trouble.push(`broker ${id} overloaded`);
+  }
+  for (const name of data.partitions) {
+    const leader = leaders[name];
+    if (leader && leader.copy.preferred && Number(leader.id) !== leader.copy.preferred) {
+      trouble.push(`${name} led by stand-in broker ${leader.id}`);
+    }
+  }
+  for (const service of data.partitions) {
+    const status = data.producers[service];
+    if (status && !status.stale && status.waiting >= BACKLOG) {
+      trouble.push(`${service} producer ${number(status.waiting)} lines behind`);
+    }
+  }
   const health = document.getElementById("health");
   health.textContent = trouble.length ? trouble.join(" · ") : "healthy";
   health.className = "health " + (trouble.length ? "trouble" : "good");
@@ -825,7 +888,7 @@ async function refresh(force = false) {
   }
 }
 
-refresh();
+loadAllEvents().then(() => refresh());
 setInterval(refresh, 1000);
 </script>
 </body>

@@ -23,7 +23,7 @@ from pathlib import Path
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.watch import leader_of  # noqa: E402
+from scripts.watch import OVERLOADED, leader_of  # noqa: E402
 
 DASHBOARD = "http://127.0.0.1:8000"
 
@@ -59,15 +59,29 @@ def describe(cluster):
         late = state.get("messages", {}).get("late_in_flight")
         if late:
             notes.append(f"{late} delayed messages on their way")
-        lines.append(f"broker {broker_id}: up" + (f" ({'; '.join(notes)})" if notes else ""))
+        load = state.get("load") or {}
+        busy = f", {load['busy']:.0%} busy" if load.get("capacity") else ""
+        if load.get("capacity") and load["busy"] >= OVERLOADED:
+            busy += ", overloaded"
+        lines.append(f"broker {broker_id}: up{busy}" + (f" ({'; '.join(notes)})" if notes else ""))
     states = {b: s for b, s in brokers.items()}
     for name in cluster["partitions"]:
         leader = leader_of(states, name)
-        lines.append(f"{name}: " + (f"led by broker {leader[0]} in epoch {leader[1]}" if leader else "no leader"))
+        if leader is None:
+            lines.append(f"{name}: no leader")
+            continue
+        line = f"{name}: led by broker {leader[0]} in epoch {leader[1]}"
+        preferred = states[leader[0]]["partitions"][name].get("preferred")
+        if preferred is not None and preferred != int(leader[0]):  # IDs are strings in JSON
+            line += f", standing in for broker {preferred} until it has caught up"
+        lines.append(line)
     storm = cluster.get("storm") or {}
     if storm.get("phase") in ("chaos", "recovering"):
         lines.append(f"chaos test ({storm['title'].lower()}): "
                      + ("running" if storm["phase"] == "chaos" else "chaos stopped, waiting for normal"))
+        if storm.get("issues"):
+            lines.append("  still waiting for: " + "; ".join(storm["issues"][:3])
+                         + (f"; and {len(storm['issues']) - 3} more" if len(storm["issues"]) > 3 else ""))
     elif storm.get("result"):
         lines.append(f"chaos test ({storm['title'].lower()}): {storm['result']}")
     return "\n".join(lines)

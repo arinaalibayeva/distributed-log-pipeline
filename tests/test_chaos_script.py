@@ -51,3 +51,33 @@ def test_dead_brokers_are_reported(cluster, dashboard):
 
 def test_kill_needs_the_dashboard_that_started_the_brokers(dashboard):
     assert chaos(dashboard, "kill", "1") == "failed: 409 this dashboard didn't start the brokers"
+
+
+def test_status_shows_load_stand_ins_and_what_recovery_waits_for():
+    from scripts.chaos import describe
+
+    quiet = {"blocked": [], "no_reply": [], "drop_rate": 0, "delay_rate": 0}
+
+    def broker(busy, roles):
+        return {"chaos": quiet, "load": {"capacity": 8, "busy": busy},
+                "partitions": {name: {"role": role, "epoch": 2, "preferred": preferred}
+                               for name, (role, preferred) in roles.items()}}
+
+    roles = {"login": ("leader", 1), "search": ("leader", 2), "upload": ("follower", 3)}
+    cluster = {
+        "partitions": ["login", "search", "upload"],
+        "brokers": {"1": None, "2": broker(0.97, roles),  # JSON keys, as /cluster sends them
+                    "3": broker(0.6, {**{n: ("follower", p) for n, (_, p) in roles.items()}, "upload": ("leader", 3)})},
+        "storm": {"phase": "recovering", "title": "Crash and rejoin",
+                  "issues": ["a", "b", "c", "d"]},
+    }
+    assert describe(cluster).splitlines() == [
+        "broker 1: down",
+        "broker 2: up, 97% busy, overloaded",
+        "broker 3: up, 60% busy",
+        "login: led by broker 2 in epoch 2, standing in for broker 1 until it has caught up",
+        "search: led by broker 2 in epoch 2",
+        "upload: led by broker 3 in epoch 2",
+        "chaos test (crash and rejoin): chaos stopped, waiting for normal",
+        "  still waiting for: a; b; c; and 1 more",
+    ]

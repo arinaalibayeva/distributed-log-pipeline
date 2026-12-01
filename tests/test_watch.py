@@ -40,3 +40,21 @@ def test_leader_after_a_takeover_is_the_one_with_the_newest_epoch():
 def test_render_without_the_leader_shows_no_lag():
     states = {1: None, 2: state(copy("follower", 3, 2), copy("leader", 0, -1), copy("follower", 0, -1)), 3: None}
     assert render(states).splitlines()[4].split() == ["login", "-", "3", "[2]", "-", "no", "leader"]
+
+
+def test_render_marks_a_stand_in_leader_and_shows_how_busy_brokers_are():
+    def standin(role, preferred):
+        return {**copy(role, 10, 9, epoch=2), "preferred": preferred}
+
+    def loaded(busy, *copies):
+        return {**state(*copies), "load": {"capacity": 8, "busy": busy}}
+
+    states = {
+        1: None,
+        2: loaded(1.0, standin("leader", 1), standin("leader", 2), standin("follower", 3)),
+        3: loaded(0.6, standin("follower", 1), standin("follower", 2), standin("leader", 3)),
+    }
+    lines = render(states).splitlines()
+    assert lines[4].endswith("leader 2, epoch 2 (standing in for 1)")
+    assert lines[5].endswith("leader 2, epoch 2")
+    assert lines[7].split() == ["busy", "-", "100%", "OVERLOADED", "60%"]

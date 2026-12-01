@@ -5,8 +5,11 @@
 For every partition it shows each broker's copy: its length and, in
 brackets, its commit index. `*` marks the leader, and copies behind the
 leader say how many lines they're missing. The end of the row names the
-leader and its epoch, which goes up by one with every takeover. A broker
-that doesn't answer is shown as DOWN.
+leader and its epoch, which goes up by one with every takeover, and says
+when the leader is only standing in for the partition's first-choice
+broker (it hands the partition back once that broker has caught up). A
+broker that doesn't answer is shown as DOWN. The last row shows how busy
+each broker is, as a share of the lines a second it can store.
 """
 
 import sys
@@ -20,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from broker import config  # noqa: E402
 
 COLUMN = 22
+OVERLOADED = 0.9  # a broker this busy (share of its capacity) is marked as overloaded
 
 
 def fetch_states(http, brokers=config.BROKERS):
@@ -67,7 +71,17 @@ def render(states, partitions=config.PARTITIONS, now=None):
                 cell += f" -{leader_length - copy['length']}"
             cells.append(cell)
         summary = f"leader {leader[0]}, epoch {leader[1]}" if leader else "no leader"
+        preferred = states[leader[0]]["partitions"][name].get("preferred") if leader else None
+        if preferred is not None and preferred != leader[0]:
+            summary += f" (standing in for {preferred})"
         lines.append(name.ljust(10) + "".join(cell.ljust(COLUMN) for cell in cells) + summary)
+    loads = {b: (states[b] or {}).get("load") or {} for b in ids}
+    if any(load.get("capacity") for load in loads.values()):
+        cells = []
+        for b in ids:
+            busy = loads[b].get("busy")
+            cells.append("-" if busy is None else f"{busy:.0%}" + (" OVERLOADED" if busy >= OVERLOADED else ""))
+        lines.append("busy".ljust(10) + "".join(cell.ljust(COLUMN) for cell in cells))
     lines += ["", "* leader   length [commit index]   -N lines behind the leader"]
     return "\n".join(lines)
 
