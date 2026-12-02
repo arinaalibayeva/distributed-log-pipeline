@@ -16,17 +16,15 @@ A small Kafka-style log pipeline in Python. Three fake services (`login`, `searc
 
 ## Running it
 
-Needs Python 3.10 or newer.
+Needs Python 3.10 or newer. One command does everything:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
 ./scripts/start_cluster.sh   # Ctrl-C stops everything
 ```
 
-Then open http://127.0.0.1:8000. Give it a couple of seconds to pick the first leaders.
+The first time, it creates a virtualenv in `.venv` and installs the requirements (and again whenever `requirements.txt` changes). Then it starts the brokers, producers and consumers, and opens the dashboard at http://127.0.0.1:8000 in your browser. Give it a couple of seconds to pick the first leaders. Set `NO_BROWSER=1` to skip opening the browser.
+
+To run the terminal commands and tests below, activate the virtualenv first: `source .venv/bin/activate`.
 
 Alerts print in the terminal. Logs go to `data/logs/` and archived lines to `data/archive/`.
 
@@ -82,10 +80,11 @@ The same controls without the dashboard:
 ```bash
 python scripts/chaos.py status
 python scripts/chaos.py kill 2        # or: restart 2
-python scripts/chaos.py cut-off 1
+python scripts/chaos.py cut-off 1     # or: reconnect 1
 python scripts/chaos.py drop 30%
 python scripts/chaos.py delay 30% 60  # delay 30% of messages by up to 60 s
 python scripts/chaos.py heal
+python scripts/chaos.py pause login   # stop a producer making new lines (or: resume login)
 python scripts/chaos.py one-way 1 deaf   # broker 1 sends but hears nothing back (or: mute)
 python scripts/chaos.py storm         # the crash-and-rejoin chaos test; `storm stop` ends it early
 python scripts/chaos.py storm partitions  # the shifting-partitions chaos test

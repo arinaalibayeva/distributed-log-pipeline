@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
-# Start the dashboard (which starts the three brokers), one producer per
-# service, and the archive and alert consumers. Alerts print here; everything
-# else logs to data/logs/. Press Ctrl-C to stop everything.
+# The one command to run the demo. It sets up a virtualenv with the
+# requirements the first time (and again when requirements.txt changes),
+# starts the dashboard (which starts the three brokers), one producer per
+# service, and the archive and alert consumers, then opens the dashboard in
+# the browser. Alerts print here; everything else logs to data/logs/. Press
+# Ctrl-C to stop everything. Set NO_BROWSER=1 to skip opening the browser.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PY=.venv/bin/python
-[ -x "$PY" ] || PY=python3
+STAMP=.venv/.requirements-installed
+if [ ! -x "$PY" ] || [ requirements.txt -nt "$STAMP" ]; then
+    if [ ! -x "$PY" ]; then
+        command -v python3 > /dev/null || { echo "python3 not found; install Python 3.10 or newer" >&2; exit 1; }
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
+            || { echo "Python 3.10 or newer is needed; python3 is $(python3 --version)" >&2; exit 1; }
+        echo "setting up .venv (first run only)..."
+        python3 -m venv .venv
+    fi
+    echo "installing requirements..."
+    "$PY" -m pip install --quiet --disable-pip-version-check -r requirements.txt
+    touch "$STAMP"
+fi
 
 # A broker already answering means another cluster is running; the new
 # brokers couldn't take their ports, and the checks below would be fooled.
@@ -53,6 +68,11 @@ for port in 8001 8002 8003; do
     fi
 done
 echo "brokers up on ports 8001-8003; dashboard on http://127.0.0.1:8000"
+if [ -z "${NO_BROWSER:-}" ]; then
+    if command -v open > /dev/null; then open http://127.0.0.1:8000           # macOS
+    elif command -v xdg-open > /dev/null; then xdg-open http://127.0.0.1:8000 > /dev/null 2>&1 &  # Linux
+    fi
+fi
 
 for service in login search upload; do
     "$PY" -m producer.producer "$service" > "data/logs/producer-$service.log" 2>&1 &
