@@ -81,3 +81,19 @@ def test_status_shows_load_stand_ins_and_what_recovery_waits_for():
         "chaos test (crash and rejoin): chaos stopped, waiting for normal",
         "  still waiting for: a; b; c; and 1 more",
     ]
+
+
+def test_reconnect_pause_and_resume_match_the_dashboard_buttons(cluster, tmp_path):
+    from producer.producer import ProducerFiles
+
+    files = ProducerFiles(tmp_path / "producers", "login")
+    with TestClient(create_app(brokers=cluster.brokers, data_dir=tmp_path)) as client:
+        chaos(client, "cut-off", "2")
+        assert chaos(client, "reconnect", "2") == "reconnected broker 2"
+        assert cluster.apps[2].state.chaos.blocked == set()
+        assert chaos(client, "pause", "login") == "paused the login producer: it stops making new lines"
+        assert files.read_control() == {"paused": True}
+        assert chaos(client, "resume", "login") == "resumed the login producer"
+        assert files.read_control() == {"paused": False}
+    with pytest.raises(SystemExit):  # only real services
+        parser().parse_args(["pause", "billing"])

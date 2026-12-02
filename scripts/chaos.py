@@ -3,6 +3,7 @@
     python scripts/chaos.py kill 2        # kill broker 2 (its log is lost)
     python scripts/chaos.py restart 2     # start it again, empty
     python scripts/chaos.py cut-off 1     # lose every message between broker 1 and the others
+    python scripts/chaos.py reconnect 1   # undo cut-off or one-way for broker 1 only
     python scripts/chaos.py one-way 1 deaf  # broker 1 sends, but hears nothing back (or: mute)
     python scripts/chaos.py drop 30%      # lose 30% of all messages between brokers
     python scripts/chaos.py delay 30% 60  # delay 30% of them, by up to 60 s each
@@ -10,6 +11,7 @@
     python scripts/chaos.py storm         # run the crash-and-rejoin chaos test (the dashboard shows it)
     python scripts/chaos.py storm partitions  # run the shifting-partitions chaos test
     python scripts/chaos.py storm stop    # stop it early
+    python scripts/chaos.py pause login   # stop the login producer making new lines (resume to start again)
     python scripts/chaos.py status        # who is up, who leads, what is being lost
 
 It sends each command to the dashboard server (started by start_cluster.sh),
@@ -23,6 +25,7 @@ from pathlib import Path
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from broker import config  # noqa: E402
 from scripts.watch import OVERLOADED, leader_of  # noqa: E402
 
 DASHBOARD = "http://127.0.0.1:8000"
@@ -97,6 +100,13 @@ def run(args, http):
     elif args.command == "cut-off":
         reply = http.post(f"/chaos/cut-off/{args.broker}")
         done = f"cut off broker {args.broker}"
+    elif args.command == "reconnect":
+        reply = http.post(f"/chaos/reconnect/{args.broker}")
+        done = f"reconnected broker {args.broker}"
+    elif args.command in ("pause", "resume"):
+        reply = http.post(f"/producers/{args.service}/{args.command}")
+        done = (f"paused the {args.service} producer: it stops making new lines" if args.command == "pause"
+                else f"resumed the {args.service} producer")
     elif args.command == "drop":
         reply = http.post("/chaos/drop", json={"rate": args.rate})
         done = f"brokers now lose {args.rate:.0%} of the messages they send each other"
@@ -131,8 +141,12 @@ def parser():
     commands = p.add_subparsers(dest="command", required=True)
     for name, help_text in (("kill", "kill a broker; its log is lost"),
                             ("restart", "start a killed broker again, empty"),
-                            ("cut-off", "lose every message between a broker and the others")):
+                            ("cut-off", "lose every message between a broker and the others"),
+                            ("reconnect", "undo cut-off or one-way for one broker")):
         commands.add_parser(name, help=help_text).add_argument("broker", type=int)
+    for name, help_text in (("pause", "stop a producer making new lines (it still sends waiting ones)"),
+                            ("resume", "let a paused producer make lines again")):
+        commands.add_parser(name, help=help_text).add_argument("service", choices=config.PARTITIONS)
     commands.add_parser("drop", help="lose a share of all messages between brokers").add_argument("rate", type=parse_rate)
     delay = commands.add_parser("delay", help="delay a share of all messages between brokers")
     delay.add_argument("rate", type=parse_rate)
