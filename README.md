@@ -32,16 +32,18 @@ Alerts print in the terminal. Logs go to `data/logs/` and archived lines to `dat
 
 ## The dashboard
 
-Each cell is one broker's copy of a partition. The leader has a blue border and shows its latest lines. Followers show whether they are in sync or how many lines behind they are. Each broker's header shows how many partitions it leads and how busy it is. On the right you can see the producers and a timeline of what happened.
+Each cell is one broker's copy of a partition. The leader has a blue border and shows its latest lines. Followers show whether they are in sync or how many lines behind they are. Each partition's first-choice broker is labelled "first choice", and a leader standing in for it says so. Each broker's header shows how many partitions it leads and how busy it is.
+
+On the right, each producer shows how many lines a second get through (out of the 5 it makes) and, when lines are waiting, how old the oldest one is. Below that, a timeline of what happened, including when a partition is handed back. The badge at the top sums up what's wrong: brokers down, partitions without a leader, network problems, overloaded brokers, stand-in leaders and producers falling behind.
 
 Things to try:
 
 - **Kill a follower.** The partition keeps going on the other two. **Restart** it and it catches up.
 - **Kill a leader.** Another broker takes over in about 2 seconds and the epoch goes up. That broker now leads two partitions: it runs at full capacity and both producers fall behind. **Restart** the killed broker and about 5 seconds after it has caught up, it gets its partition back and the backlogs clear.
-- **Cut off a leader.** It steps down and the other two carry on. **Heal network** and it comes back as a follower.
+- **Cut off a leader.** It steps down and the other two carry on. **Heal network** and it comes back as a follower, then gets its partition back about 5 seconds after it has caught up.
 - **Drop 30%** of the messages between brokers. All copies still end up the same.
 - **Delay 30%** of the messages between brokers, by up to 60 seconds each. A message delayed longer than half a second looks lost to its sender, but still arrives later, sometimes from a leader that has since been replaced. Brokers ignore what is out of date.
-- **Kill one broker and cut off another.** No partition has a majority, so producers show lines waiting instead of losing them. Heal and restart, and they go through.
+- **Kill one broker and cut off another.** No partition has a majority, so producers show lines waiting instead of losing them. Heal and restart, and they go through. Each partition then returns to its first-choice broker.
 
 ## The chaos tests
 
@@ -71,7 +73,7 @@ Each one breaks the cluster in many ways at once for about a minute, then checks
 | 42 s | Flapping: four times, a random broker is cut off, made deaf, or made mute (it hears everything but nobody hears it) for a few seconds |
 | 58 s | The chaos stops |
 
-While a test runs, the panel charts how many lines behind its leader each broker's copy of each partition is, and the network bar counts lost, delayed and still-arriving messages. Delayed messages keep arriving for up to a minute after the chaos stops. The test then waits until the cluster is back to normal: every broker up and following the same leaders, each partition led by its first-choice broker again, every copy caught up, and no producer holding lines it couldn't send. Producers keep making lines through the chaos, so they usually have a few hundred waiting at the end, and most of the recovery time (about 2 minutes) goes on sending those. Last, it checks that each leader has committed every line its producer was told is stored. It reports how long recovery took, or what was still wrong after 5 minutes.
+While a test runs, the panel charts how many lines behind its leader each broker's copy of each partition is, and the network bar counts lost, delayed and still-arriving messages. Delayed messages keep arriving for up to a minute after the chaos stops. The test then waits until the cluster is back to normal: every broker up and following the same leaders, each partition led by its first-choice broker again, every copy caught up, and no producer holding lines it couldn't send. Producers keep making lines through the chaos, so they usually have a few hundred waiting at the end, and most of the recovery time (about 2 minutes) goes on sending those. Meanwhile the panel lists what the test is still waiting for. Last, it checks that each leader has committed every line its producer was told is stored, and that the archive files hold every committed line exactly once and in order, so nothing is lost or doubled anywhere from producer to archive. It reports how long recovery took, or what was still wrong after 5 minutes.
 
 ## From the terminal
 
@@ -89,7 +91,7 @@ python scripts/chaos.py storm         # the crash-and-rejoin chaos test; `storm 
 python scripts/chaos.py storm partitions  # the shifting-partitions chaos test
 ```
 
-`python scripts/watch.py` shows the cluster in a second terminal instead of the browser.
+`python scripts/watch.py` shows the cluster in a second terminal instead of the browser. Both it and `chaos.py status` also show how busy each broker is and which leaders are standing in for a partition's first-choice broker.
 
 ## Tests
 
