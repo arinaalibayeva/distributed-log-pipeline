@@ -4,6 +4,7 @@ Run one per broker:
 
     python -m broker.server 1
     python -m broker.server 1 --rejoin   # coming back after a crash (see "Rejoining" in node.py)
+    python -m broker.server 1 --capacity 0   # no limit on lines a second (scripts/measure.py uses this)
 
 Endpoints:
     POST /partitions/{name}/append      store a log line; replies once it is committed (leader only)
@@ -291,15 +292,24 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
 
 def main():
     args = sys.argv[1:]
+    usage = (f"usage: python -m broker.server <broker id: {', '.join(map(str, config.BROKERS))}> "
+             f"[--rejoin] [--capacity <lines a second, 0 for no limit>]")
     rejoining = "--rejoin" in args
     args = [a for a in args if a != "--rejoin"]
+    capacity = config.CAPACITY
+    if "--capacity" in args:
+        i = args.index("--capacity")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            sys.exit(usage)
+        capacity = int(args[i + 1]) or None
+        del args[i:i + 2]
     if len(args) != 1 or not args[0].isdigit() or int(args[0]) not in config.BROKERS:
-        sys.exit(f"usage: python -m broker.server <broker id: {', '.join(map(str, config.BROKERS))}> [--rejoin]")
+        sys.exit(usage)
     broker_id = int(args[0])
     port = config.port_of(broker_id)
     print(f"broker {broker_id} listening on port {port}" + (" (rejoining after a crash)" if rejoining else ""),
           flush=True)
-    app = create_app(broker_id, rejoining=rejoining, capacity=config.CAPACITY, handback_after=config.HANDBACK_AFTER)
+    app = create_app(broker_id, rejoining=rejoining, capacity=capacity, handback_after=config.HANDBACK_AFTER)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

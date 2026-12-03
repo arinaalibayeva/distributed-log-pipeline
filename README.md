@@ -92,6 +92,17 @@ python scripts/chaos.py storm partitions  # the shifting-partitions chaos test
 
 `python scripts/watch.py` shows the cluster in a second terminal instead of the browser. Both it and `chaos.py status` also show how busy each broker is and which leaders are standing in for a partition's first-choice broker.
 
+## Measurements
+
+`scripts/measure.py` measures how the cluster behaves under failures and draws graphs for a report. It starts its own brokers, so stop the demo first:
+
+```bash
+pip install -r requirements-measure.txt   # matplotlib, for the graphs
+python scripts/measure.py                 # about 30-45 minutes; --quick for a short check
+```
+
+It crashes the login leader 20 times while producers send 5 lines a second each, timing how long until another broker leads and until a line is accepted again, and recording how many lines pile up and when the backlog is gone. Then it runs 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, with and without the capacity limit, recording throughput, acknowledgement latency and leader changes. Results, graphs and a summary land in `results/`.
+
 ## Tests
 
 ```bash
