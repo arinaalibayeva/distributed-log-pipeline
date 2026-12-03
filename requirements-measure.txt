@@ -1,0 +1,3 @@
+# Only for scripts/measure.py, which draws the graphs.
+-r requirements.txt
+matplotlib==3.10.7
