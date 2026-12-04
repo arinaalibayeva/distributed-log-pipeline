@@ -2,9 +2,9 @@
 
     python -m consumers.archive [--dir data/archive]
 
-Each file holds one JSON entry per line, in offset order. On restart the
-archive picks up where it left off: a file with N lines already holds
-offsets 0 to N-1, so reading resumes from offset N. Brokers keep their logs
+Each file holds one JSON entry per line, in offset order. New leaders'
+marker entries are left out, so offsets can skip a number. On restart the
+archive picks up where it left off, after the last offset in the file. Brokers keep their logs
 in memory, so a restarted cluster starts again from offset 0; the files only
 match the cluster they were written from, and start_cluster.sh clears them.
 """
@@ -23,7 +23,7 @@ class Archive:
     def __init__(self, client, directory, partitions=config.PARTITIONS):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        offsets = {name: self._count_lines(name) for name in partitions}
+        offsets = {name: self._next_offset(name) for name in partitions}
         self.consumer = Consumer(client, partitions, offsets=offsets)
 
     def path(self, partition):
@@ -41,12 +41,17 @@ class Archive:
                     f.write(json.dumps(entry) + "\n")
         return len(entries)
 
-    def _count_lines(self, partition):
+    def _next_offset(self, partition):
+        """The offset after the last one in the partition's file (0 if there is none)."""
         path = self.path(partition)
         if not path.exists():
             return 0
+        last = None
         with path.open() as f:
-            return sum(1 for _ in f)
+            for row in f:
+                if row.strip():
+                    last = row
+        return json.loads(last)["offset"] + 1 if last else 0
 
 
 def main():

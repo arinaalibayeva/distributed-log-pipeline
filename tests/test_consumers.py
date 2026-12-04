@@ -92,3 +92,41 @@ def test_archive_resumes_where_it_left_off(cluster, writer, tmp_path):
     assert restarted.poll() == 1
     ids = [json.loads(row)["line"]["msg_id"] for row in restarted.path("login").read_text().splitlines()]
     assert ids == ["login-0", "login-1", "login-2", "login-3"]
+
+
+class FakeClient:
+    """Answers reads from a fixed log, `limit` entries at a time."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def call(self, name, method, path, params):
+        start = params["offset"]
+        return {"entries": [e for e in self.log if e["offset"] >= start][:params["limit"]]}
+
+
+def test_consumer_skips_markers_but_moves_past_their_offsets():
+    from broker.partition import marker_line
+    log = [{"offset": 0, "epoch": 0, "line": make_line(0)},
+           {"offset": 1, "epoch": 1, "line": marker_line("login", 1, leader=2)},
+           {"offset": 2, "epoch": 1, "line": make_line(1)},
+           {"offset": 3, "epoch": 2, "line": marker_line("login", 2, leader=1)}]
+    consumer = Consumer(FakeClient(log), partitions=["login"], batch=2)
+    assert [e["line"]["msg_id"] for e in consumer.poll()] == ["login-0"]
+    assert consumer.offsets["login"] == 2
+    assert [e["line"]["msg_id"] for e in consumer.poll()] == ["login-1"]
+    assert consumer.offsets["login"] == 4  # a batch ending in a marker doesn't hold the consumer up
+    assert consumer.poll() == []
+
+
+def test_archive_resumes_after_the_last_offset_in_its_file(tmp_path):
+    from broker.partition import marker_line
+    log = [{"offset": 0, "epoch": 0, "line": make_line(0)},
+           {"offset": 1, "epoch": 1, "line": marker_line("login", 1, leader=2)},
+           {"offset": 2, "epoch": 1, "line": make_line(1)}]
+    Archive(FakeClient(log[:2]), tmp_path, partitions=["login"]).poll()
+    restarted = Archive(FakeClient(log), tmp_path, partitions=["login"])
+    assert restarted.consumer.offsets["login"] == 1  # the marker isn't in the file, so it is read again and skipped
+    assert restarted.poll() == 1
+    rows = [json.loads(row) for row in restarted.path("login").read_text().splitlines()]
+    assert [(e["offset"], e["line"]["msg_id"]) for e in rows] == [(0, "login-0"), (2, "login-1")]

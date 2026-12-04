@@ -86,6 +86,7 @@
   .lines { font: 13px/1.5 ui-monospace, Menlo, monospace; display: flex; flex-direction: column; gap: 1px; margin-top: 4px; }
   .lines div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .lines .offset { color: var(--muted); }
+  .lines .marker { color: var(--muted); font-style: italic; }
   .uncommitted { opacity: 0.45; }
   .ERROR { color: var(--bad); font-weight: 600; } .WARN { color: var(--warn); }
 
@@ -458,6 +459,12 @@ function linesOf(copy, count) {
   const lines = el("div", "lines");
   for (const entry of copy.last_entries.slice(-count)) {
     const line = el("div", entry.offset > copy.commit_index ? "uncommitted" : "");
+    if (entry.line.marker) {  // a new leader's marker: not a log line, and consumers skip it
+      line.append(el("span", "offset", `${entry.offset} `), el("span", "marker", `— broker ${entry.line.leader} took over (epoch ${entry.line.epoch}) —`));
+      line.title = "Marker entry: a new leader writes one to commit the lines it inherited. Consumers skip it.";
+      lines.append(line);
+      continue;
+    }
     line.append(el("span", "offset", `${entry.offset} `), el("span", entry.line.level, entry.line.level), ` ${entry.line.text}`);
     line.title = line.textContent;
     lines.append(line);
