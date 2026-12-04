@@ -7,6 +7,7 @@ A small Kafka-style log pipeline in Python. Three fake services (`login`, `searc
 - Each service has its own partition: an append-only log with offsets.
 - Every partition is copied to all three brokers. A line is only acknowledged once 2 of the 3 brokers have it, so one broker can crash without losing acknowledged lines.
 - Each partition has one leader. If the leader stops sending heartbeats for about 2 seconds, another broker takes over with a higher epoch. A leader that can't reach the others steps down, so an old leader can't overwrite anything.
+- A new leader that inherits lines nobody has confirmed as committed writes one marker entry in its own epoch, like Raft's no-op entry. Once a majority has the marker, the lines before it are committed too. Lines keep the epoch they were written in, so every copy of a committed line is identical, epoch included. Consumers and the archive skip markers; the dashboard shows them as "broker N took over".
 - Each partition has a first-choice leader (login on broker 1, search on 2, upload on 3). Once that broker is back and has been caught up for 5 seconds, the stand-in leader hands the partition back. It stops taking new lines, waits until the first choice has every line, then tells it to take over at once.
 - A broker can store 8 lines a second, one at a time. Each producer sends 5 a second, so a broker leading one partition is about 60% busy, and one leading two after a takeover can't keep up until it hands one back.
 - A crashed broker comes back empty and copies what it missed from the leader. Until it has caught up, it doesn't vote in takeovers, because it no longer holds the lines it had acknowledged before the crash.
@@ -109,7 +110,7 @@ It crashes the login leader 20 times while producers send 5 lines a second each,
 pytest
 ```
 
-The tests start three real brokers, cut them off from each other, drop and delay messages and crash leaders while writing, then check that every acknowledged line is stored exactly once and all copies hold the same lines.
+The tests start three real brokers, cut them off from each other, drop and delay messages and crash leaders while writing, then check that every acknowledged line is stored exactly once and all copies hold the same lines. One test recreates the sequence of two takeovers that used to leave copies of a committed line with different epochs.
 
 ## Layout
 

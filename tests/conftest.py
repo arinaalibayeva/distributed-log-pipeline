@@ -23,6 +23,7 @@ import uvicorn
 from broker import config
 from broker.client import ClusterClient
 from broker.node import BrokerNode
+from broker.partition import is_marker
 from broker.server import create_app
 
 INITIAL_LEADERS = {name: config.initial_leader(name) for name in config.PARTITIONS}
@@ -139,7 +140,14 @@ class LocalCluster:
         return TestTransport(self.brokers)
 
     def entries(self, broker_id, partition):
-        """Return a copy of every entry broker `broker_id` stores for `partition`."""
+        """Return a copy of every log line entry broker `broker_id` stores for `partition`.
+
+        New leaders' marker entries are left out (see log()), as consumers skip them.
+        """
+        return [e for e in self.log(broker_id, partition) if not is_marker(e)]
+
+    def log(self, broker_id, partition):
+        """Return a copy of every entry broker `broker_id` stores for `partition`, markers included."""
         return list(self.node(broker_id).partitions[partition].entries)
 
 
@@ -240,11 +248,11 @@ def check_invariants(cluster, partition, leader, acked, brokers=(1, 2, 3)):
 
 
 def wait_for_copies(cluster, partition, length, brokers=(1, 2, 3)):
-    """Wait until every broker holds `length` entries and has committed them all."""
+    """Wait until every broker holds `length` log lines and has committed them all (and any markers)."""
     def caught_up():
         return all(
             len(cluster.entries(b, partition)) == length
-            and cluster.node(b).partitions[partition].commit_index == length - 1
+            and cluster.node(b).partitions[partition].commit_index == len(cluster.log(b, partition)) - 1
             for b in brokers
         )
     wait_until(caught_up, message=f"{partition} to reach {length} committed entries on {brokers}")

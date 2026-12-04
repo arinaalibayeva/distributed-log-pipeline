@@ -15,9 +15,13 @@ agrees only if it hasn't heard from a leader recently either, and it agrees
 to at most one broker per epoch, so a takeover needs a majority and there is
 never more than one leader per epoch. Agreeing brokers send back the end of
 their logs. The new leader keeps whichever log is most up to date (newest
-last epoch, then longest) and marks its uncommitted lines with its own epoch
-before serving: every committed line is on a majority, so one of the brokers
-in the takeover has it. A leader steps down when it learns of a newer epoch
+last epoch, then longest): every committed line is on a majority, so one of
+the brokers in the takeover has it. A leader only commits entries of its
+own epoch by counting copies, so if it inherits uncommitted lines it adds a
+marker entry in its own epoch before serving (see partition.marker_line),
+and they are committed along with the marker. They keep the epoch they were
+written in, so every copy of a committed line is identical, epoch included
+(as in Raft, whose new leaders write a no-op entry for the same reason). A leader steps down when it learns of a newer epoch
 or can't reach a majority. It keeps the lines it never saw committed: some
 it inherited when it took over may have been committed, and acknowledged,
 by the leader before it, so it may be one of the few brokers that still
@@ -57,7 +61,7 @@ import secrets
 import time
 
 from broker import config
-from broker.partition import GapError, Partition, StaleEpochError, commit_index_from_lengths
+from broker.partition import GapError, Partition, StaleEpochError, commit_index_from_lengths, marker_line
 
 
 class NotLeaderError(Exception):
@@ -240,8 +244,7 @@ class BrokerNode:
         Then commit whatever a majority of brokers have, as long as that
         line carries this leader's epoch: lines from earlier epochs are only
         committed by committing a line of the current epoch after them (a new
-        leader marks the lines it inherits with its epoch, so this doesn't
-        hold anything up). The length can go down, for example when a
+        leader's marker entry, so this doesn't hold anything up). The length can go down, for example when a
         follower restarts empty; the leader then resends from there. The
         commit index never goes down. Returns True if the commit index moved
         forward.
@@ -417,8 +420,10 @@ class BrokerNode:
         `commit_index` is the one this broker sent with its request (each
         reply's entries start just after it). Keeps the most up-to-date log
         of this broker and the replies, commits whatever any of them had
-        committed, and marks the rest with `epoch`. Returns False, changing
-        nothing, if another broker has taken over in the meantime.
+        committed, and adds a marker entry in `epoch` if that leaves any
+        lines uncommitted, so they can be committed.
+        Returns False, changing nothing, if another broker has taken over in
+        the meantime.
         `handover` says the old leader asked for this takeover.
         """
         partition = self.partitions[name]
@@ -430,7 +435,8 @@ class BrokerNode:
             partition.adopt(commit_index + 1, best["entries"])
         committed = max([commit_index] + [r["commit_index"] for r in replies])
         partition.commit(min(committed, len(partition) - 1))
-        partition.restamp(partition.commit_index + 1, epoch)
+        if partition.commit_index < len(partition) - 1:
+            partition.append(marker_line(name, epoch, self.id), epoch)
 
         now = _now(now)
         self.leaders[name] = self.id

@@ -3,7 +3,7 @@
 import pytest
 
 from broker.node import BrokerNode, NotLeaderError
-from broker.partition import StaleEpochError
+from broker.partition import StaleEpochError, is_marker
 from conftest import make_line, make_node
 
 TIMEOUT = 1.5  # BrokerNode's default leader_timeout
@@ -52,7 +52,13 @@ def sync(leader, follower, name="login", now=LATER):
 
 
 def msg_ids(node, name="login"):
-    return [e["line"]["msg_id"] for e in node.partitions[name].entries]
+    """The msg_ids of `node`'s log lines, leaving out new leaders' markers."""
+    return [e["line"]["msg_id"] for e in node.partitions[name].entries if not is_marker(e)]
+
+
+def log(node, name="login"):
+    """Every entry of `node`'s copy, as (offset, epoch, msg_id), markers included."""
+    return [(e["offset"], e["epoch"], e["line"]["msg_id"]) for e in node.partitions[name].entries]
 
 
 def test_next_broker_in_line_times_out_first():
@@ -163,17 +169,56 @@ def test_new_leader_keeps_every_committed_line():
     assert nodes[2].partitions["login"].epoch == 1
 
 
-def test_new_leader_marks_inherited_uncommitted_lines_with_its_epoch():
+def test_new_leader_commits_inherited_lines_with_a_marker_and_keeps_their_epoch():
     nodes = cluster()
     for n in range(3):
         nodes[1].append("login", make_line(n))
     deliver(nodes[1], nodes[3], now=1.0)  # broker 3 has all 3, but nobody learned they're committed
     nodes[3].partitions["login"].commit_index = -1
     assert take_over(nodes[2], [nodes[3]]) is True
-    assert [e["epoch"] for e in nodes[2].partitions["login"].entries] == [1, 1, 1]
+    assert log(nodes[2]) == [(0, 0, "login-0"), (1, 0, "login-1"), (2, 0, "login-2"), (3, 1, "login-epoch-1")]
+    assert nodes[2].partitions["login"].commit_index == -1  # not until a majority has the marker
     sync(nodes[2], nodes[3])
-    assert nodes[2].partitions["login"].commit_index == 2
-    assert nodes[3].partitions["login"].commit_index == 2
+    assert nodes[2].partitions["login"].commit_index == 3
+    assert nodes[3].partitions["login"].commit_index == 3
+    assert log(nodes[3]) == log(nodes[2])
+
+
+def test_no_marker_when_every_inherited_line_is_committed():
+    nodes = cluster()
+    for n in range(3):
+        nodes[1].append("login", make_line(n))
+    sync(nodes[1], nodes[3], now=1.0)
+    assert take_over(nodes[2], [nodes[3]]) is True
+    assert log(nodes[2]) == [(0, 0, "login-0"), (1, 0, "login-1"), (2, 0, "login-2")]
+
+
+def test_committed_lines_carry_the_same_epoch_on_every_copy_after_two_takeovers():
+    # The sequence that used to leave copies with different epochs, when a
+    # new leader relabelled the lines it inherited with its own epoch:
+    # broker 1 commits line 0 with broker 2 (epoch 0), but is cut off before
+    # broker 2 hears it is committed. Broker 3 takes over with broker 2
+    # (epoch 1) and then crashes. Broker 1 comes back and takes over with
+    # broker 2 (epoch 2); it already has line 0 committed, so it never
+    # resends it. With relabelling, broker 1 kept line 0 as epoch 0 while
+    # broker 2 had it as epoch 1.
+    nodes = cluster()
+    nodes[1].append("login", make_line(0))
+    deliver(nodes[1], nodes[2], now=1.0)
+    assert nodes[1].partitions["login"].commit_index == 0
+    assert nodes[2].partitions["login"].commit_index == -1
+
+    assert take_over(nodes[3], [nodes[2]]) is True
+    sync(nodes[3], nodes[2])
+    assert nodes[2].partitions["login"].commit_index == 1  # line 0 and broker 3's marker
+    del nodes[3]  # crashes
+
+    nodes[1].step_down("login", now=LATER + 5)  # it lost its majority
+    assert take_over(nodes[1], [nodes[2]], now=LATER + 10) is True
+    sync(nodes[1], nodes[2], now=LATER + 10)
+    expected = [(0, 0, "login-0"), (1, 1, "login-epoch-1")]
+    assert log(nodes[1]) == log(nodes[2]) == expected
+    assert nodes[1].partitions["login"].commit_index == nodes[2].partitions["login"].commit_index == 1
 
 
 def test_new_leader_keeps_its_own_log_when_it_is_more_up_to_date():

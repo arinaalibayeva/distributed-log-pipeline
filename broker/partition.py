@@ -3,7 +3,27 @@
 A partition stores log lines in the order they arrive. Each line gets an
 offset (0, 1, 2, ...) that never changes once assigned. This module has no
 networking code, so it can be tested on its own.
+
+Besides log lines, a partition holds one marker entry for every leader that
+takes it over (see marker_line). Readers get markers along with the lines,
+so offsets stay consecutive, and skip them (see is_marker).
 """
+
+
+def marker_line(name, epoch, leader):
+    """The marker entry a new leader of partition `name` writes in `epoch`.
+
+    Like Raft's no-op entry: once it is committed, so is every line before
+    it, and the leader never has to change the epoch of lines it inherited.
+    Its msg_id is unique, as only one broker leads per epoch.
+    """
+    return {"msg_id": f"{name}-epoch-{epoch}", "service": name, "marker": True, "leader": leader,
+            "epoch": epoch, "text": f"broker {leader} took over {name} in epoch {epoch}"}
+
+
+def is_marker(entry):
+    """Whether a stored entry is a new leader's marker rather than a log line."""
+    return bool(entry["line"].get("marker"))
 
 
 class StaleEpochError(Exception):
@@ -81,9 +101,10 @@ class Partition:
         the leader has at offset start - 1. An entry is identified by its
         msg_id and the epoch of the leader that wrote it: one leader writes
         at most one entry per offset, so if the entry before `start` matches,
-        this log matches the leader's all the way up to `start`. Committed
-        entries are the same on every broker, so for those only the msg_id
-        is compared (a new leader may have stamped them with a newer epoch).
+        this log matches the leader's all the way up to `start`. An entry
+        keeps the epoch it was written in on every broker, for good.
+        Committed entries are the same on every broker, so for those only
+        the msg_id needs comparing.
 
         Entries this log already has are skipped. An entry that differs from
         an uncommitted one replaces it and everything after it, because the
@@ -111,7 +132,6 @@ class Partition:
             offset = entry["offset"]
             if offset < len(self.entries):
                 if self._matches(offset, entry["line"]["msg_id"], entry["epoch"]):
-                    self.entries[offset]["epoch"] = entry["epoch"]
                     continue
                 self._truncate_from(offset)
             self._add(entry)
@@ -130,17 +150,6 @@ class Partition:
         self._truncate_from(start)
         for entry in entries:
             self._add(entry)
-
-    def restamp(self, start, epoch):
-        """Mark every entry from offset `start` on as written in `epoch`.
-
-        A new leader does this to the uncommitted entries it inherits, so
-        they count as its own: it then commits them like new lines once a
-        majority has them, and no later leader can mistake them for an older,
-        abandoned history.
-        """
-        for entry in self.entries[start:]:
-            entry["epoch"] = epoch
 
     def follow_commit(self, leader_commit, verified_end=None):
         """Move the commit index up to the leader's, capped at what's known to match.

@@ -1,6 +1,7 @@
 import pytest
 
-from broker.partition import ConflictError, GapError, Partition, StaleEpochError, commit_index_from_lengths
+from broker.partition import (ConflictError, GapError, Partition, StaleEpochError, commit_index_from_lengths,
+                              is_marker, marker_line)
 
 
 def make_line(n):
@@ -330,12 +331,12 @@ def test_same_line_from_a_newer_epoch_replaces_an_uncommitted_entry():
     assert [(e["line"]["msg_id"], e["epoch"]) for e in p.read_uncommitted()] == [("id-0", 1), ("id-1", 2)]
 
 
-def test_committed_entry_takes_the_leaders_newer_epoch():
+def test_an_entry_keeps_the_epoch_it_was_written_in():
     p = Partition("login")
     p.replicate(0, [make_entry(0, epoch=1), make_entry(1, epoch=1)], epoch=1)
     p.commit(1)
     assert p.replicate(1, [make_entry(1, epoch=2)], epoch=2, prev_msg_id="id-0", prev_epoch=1) == 2
-    assert [e["epoch"] for e in p.read_uncommitted()] == [1, 2]
+    assert [e["epoch"] for e in p.read_uncommitted()] == [1, 1]
     assert p.commit_index == 1
 
 
@@ -375,8 +376,11 @@ def test_adopt_never_replaces_committed_entries():
     assert len(p) == 2
 
 
-def test_restamp_marks_the_tail_with_a_new_epoch():
+def test_a_marker_is_an_entry_readers_can_tell_apart_from_log_lines():
     p = Partition("login")
-    p.replicate(0, [make_entry(0), make_entry(1), make_entry(2)], epoch=0)
-    p.restamp(1, 5)
-    assert [e["epoch"] for e in p.read_uncommitted()] == [0, 5, 5]
+    p.append(make_entry(0)["line"])
+    offset = p.append(marker_line("login", 3, leader=2), epoch=3)
+    assert offset == 1 and p.entries[1]["epoch"] == 3
+    assert [is_marker(e) for e in p.entries] == [False, True]
+    assert p.entries[1]["line"]["msg_id"] == "login-epoch-3"
+    assert p.append(marker_line("login", 3, leader=2), epoch=3) == 1  # stored once

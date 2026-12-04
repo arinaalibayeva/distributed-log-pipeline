@@ -12,7 +12,7 @@ Endpoints:
     POST /partitions/{name}/replicate   entries copied from the leader (followers only)
     POST /partitions/{name}/takeover    another broker asks to take over the partition
     POST /partitions/{name}/lead-now    the leader asks this broker to take over at once (a handover)
-    GET  /state                         summary of every partition, for the dashboard
+    GET  /state                         summary of every partition, for the dashboard (?tail=N: last N entries)
     GET  /admin/chaos                   which messages to other brokers are being lost
     POST /admin/chaos                   lose or delay messages to other brokers (see chaos.py)
     POST /admin/heal                    stop losing and delaying messages
@@ -58,10 +58,23 @@ class LogLine(BaseModel):
     ts: float
 
 
+class MarkerLine(BaseModel):
+    """The entry a new leader writes when it takes over (see partition.marker_line).
+
+    Only brokers write these: producers append LogLines.
+    """
+    msg_id: str
+    service: str
+    marker: Literal[True]
+    leader: int
+    epoch: int = Field(ge=0)
+    text: str
+
+
 class Entry(BaseModel):
     offset: int = Field(ge=0)
     epoch: int = Field(ge=0)
-    line: LogLine
+    line: LogLine | MarkerLine
 
 
 class ReplicateRequest(BaseModel):
@@ -265,8 +278,8 @@ def create_app(broker_id, brokers=config.BROKERS, interval=0.2, batch=500, ack_t
         return {"started": takeover.lead_now(name, request.leader, request.epoch)}
 
     @app.get("/state")
-    async def state():
-        return {**node.state(), "chaos": chaos.settings(), "messages": chaos.stats, "load": workload.stats()}
+    async def state(tail: int = Query(5, ge=0)):
+        return {**node.state(tail), "chaos": chaos.settings(), "messages": chaos.stats, "load": workload.stats()}
 
     @app.get("/admin/chaos")
     async def get_chaos():
