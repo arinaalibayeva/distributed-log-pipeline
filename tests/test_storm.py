@@ -239,17 +239,30 @@ def archived(*msg_ids, offsets=None):
     return [{"offset": o, "line": {"msg_id": m}} for o, m in zip(offsets, msg_ids)]
 
 
+def committed(*msg_ids, offsets=None):
+    return list(zip(offsets or range(len(msg_ids)), msg_ids))
+
+
 def test_archive_problems_finds_gaps_repeats_wrong_lines_and_missing_lines():
-    assert archive_problems("login", archived("a", "b", "c"), ["a", "b", "c"]) == []
-    assert archive_problems("login", archived("a", "b", "c", "d"), ["a", "b", "c"]) == []  # committed since the read
-    assert archive_problems("login", archived("a", "c", offsets=[0, 2]), ["a", "b", "c"]) == [
+    assert archive_problems("login", archived("a", "b", "c"), committed("a", "b", "c")) == []
+    assert archive_problems("login", archived("a", "b", "c", "d"), committed("a", "b", "c")) == []  # committed since the read
+    assert archive_problems("login", archived("a", "c", offsets=[0, 2]), committed("a", "b", "c")) == [
         "the login archive has offset 2 where offset 1 belongs",
         "the login archive is missing 1 committed lines",
     ]
-    assert archive_problems("login", archived("a", "a"), ["a", "b"]) == ["the login archive holds line a twice"]
-    assert archive_problems("login", archived("a", "x"), ["a", "b"]) == [
+    assert archive_problems("login", archived("a", "a"), committed("a", "b")) == ["the login archive holds line a twice"]
+    assert archive_problems("login", archived("a", "x"), committed("a", "b")) == [
         "the login archive has a different line at offset 1 than the cluster"]
-    assert archive_problems("login", archived("a"), ["a", "b", "c"]) == ["the login archive is missing 2 committed lines"]
+    assert archive_problems("login", archived("a"), committed("a", "b", "c")) == [
+        "the login archive is missing 2 committed lines"]
+
+
+def test_archive_problems_expects_the_offsets_markers_take_up_to_be_skipped():
+    # A new leader's marker sits at offset 1: consumers skip it.
+    lines = committed("a", "b", "c", offsets=[0, 2, 3])
+    assert archive_problems("login", archived("a", "b", "c", offsets=[0, 2, 3]), lines) == []
+    assert archive_problems("login", archived("a", "b", "c"), lines) == [
+        "the login archive has offset 1 where offset 2 belongs"]
 
 
 def run_with_archive(result):

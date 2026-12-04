@@ -257,4 +257,4 @@ def test_archive_check_compares_the_archive_files_with_the_cluster(cluster, tmp_
         assert client.portal.call(check) == []
         with archive.path("login").open("a") as f:  # the same line written again
             f.write(archive.path("login").read_text().splitlines()[-1] + "\n")
-        assert client.portal.call(check) == ["the login archive has offset 4 where offset 5 belongs"]
+        assert client.portal.call(check) == ["the login archive holds line login-4 twice"]

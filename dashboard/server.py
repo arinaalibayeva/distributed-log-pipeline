@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 from broker import config
+from broker.partition import is_marker
 from dashboard.events import IN_SYNC, EventLog, leader_of
 from dashboard.storm import SCENARIOS, Storm, archive_problems
 from producer.producer import ProducerFiles
@@ -429,24 +430,28 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         with path.open() as f:
             return [json.loads(line) for line in f if line.strip()]
 
-    async def read_committed(broker_id, name, count):
-        """The msg_ids of the first `count` committed lines of `name`, read from its leader."""
-        msg_ids = []
-        while len(msg_ids) < count:
+    async def read_committed(broker_id, name):
+        """(offset, msg_id) of every committed log line of `name`, read from its leader.
+
+        New leaders' marker entries are left out, as consumers skip them.
+        """
+        lines = []
+        offset = 0
+        while True:
             response = await app.state.http.get(f"{brokers[broker_id]}/partitions/{name}/read",
-                                                params={"offset": len(msg_ids), "limit": 1000})
+                                                params={"offset": offset, "limit": 1000})
             entries = response.json()["entries"]
             if not entries:
-                break
-            msg_ids += [entry["line"]["msg_id"] for entry in entries]
-        return msg_ids[:count]
+                return lines
+            lines += [(entry["offset"], entry["line"]["msg_id"]) for entry in entries if not is_marker(entry)]
+            offset = entries[-1]["offset"] + 1
 
     async def check_archive():
         """What's wrong with the archive compared with the cluster; None if there is no archive.
 
-        Gives the archive consumer up to ARCHIVE_CATCH_UP seconds to write
-        every line the leaders have committed now, then compares each file
-        line by line with its leader's log.
+        Reads every line the leaders have committed now, gives the archive
+        consumer up to ARCHIVE_CATCH_UP seconds to write them all, then
+        compares each file line by line with its leader's log.
         """
         if not archive_dir.exists():
             return None
@@ -454,21 +459,19 @@ def create_app(brokers=config.BROKERS, processes=None, data_dir="data", watch_ev
         leaders = {name: leader_of(states, name) for name in config.PARTITIONS}
         if any(leader is None for leader in leaders.values()):
             return ["a partition has no leader to compare the archive with"]
-        target = {name: states[leader[0]]["partitions"][name]["commit_index"] + 1
-                  for name, leader in leaders.items()}
+        try:
+            committed = {name: await read_committed(leader[0], name) for name, leader in leaders.items()}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            return [f"couldn't read the cluster to compare the archive with: {exc!r}"]
         deadline = time.monotonic() + ARCHIVE_CATCH_UP
         while True:
             archived = {name: await asyncio.to_thread(read_archive, name) for name in config.PARTITIONS}
-            if all(len(archived[n]) >= target[n] for n in target) or time.monotonic() >= deadline:
+            if all(len(archived[n]) >= len(committed[n]) for n in committed) or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(0.5)
         found = []
-        try:
-            for name, leader in leaders.items():
-                committed = await read_committed(leader[0], name, max(target[name], len(archived[name])))
-                found += archive_problems(name, archived[name], committed)
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            return [f"couldn't read the cluster to compare the archive with: {exc!r}"]
+        for name in config.PARTITIONS:
+            found += archive_problems(name, archived[name], committed[name])
         return found
 
     app.state.storm = storm = Storm(SimpleNamespace(

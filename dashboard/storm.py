@@ -163,23 +163,27 @@ def archive_problems(name, archived, committed):
     """What's wrong with one partition's archive file; empty when nothing is.
 
     `archived` is the file's entries in file order; `committed` is the
-    msg_ids the leader has committed, offset 0 first. The file must hold
-    offsets 0, 1, 2, ... with no gaps or repeats, each the line the cluster
-    committed there, and must have caught up with `committed`.
+    (offset, msg_id) of every log line the leader has committed, in offset
+    order, leaving out new leaders' markers. The file must hold those lines,
+    in that order, with no gaps or repeats, and must have caught up with
+    `committed`. It may hold more, committed since `committed` was read.
     """
     found = []
     seen = set()
     for i, entry in enumerate(archived):
         msg_id = entry["line"]["msg_id"]
-        if entry["offset"] != i:
-            found.append(f"the {name} archive has offset {entry['offset']} where offset {i} belongs")
-            break
         if msg_id in seen:
             found.append(f"the {name} archive holds line {msg_id} twice")
             break
         seen.add(msg_id)
-        if i < len(committed) and committed[i] != msg_id:
-            found.append(f"the {name} archive has a different line at offset {i} than the cluster")
+        if i >= len(committed):
+            break
+        offset, expected = committed[i]
+        if entry["offset"] != offset:
+            found.append(f"the {name} archive has offset {entry['offset']} where offset {offset} belongs")
+            break
+        if msg_id != expected:
+            found.append(f"the {name} archive has a different line at offset {offset} than the cluster")
             break
     if len(archived) < len(committed):
         found.append(f"the {name} archive is missing {len(committed) - len(archived)} committed lines")
