@@ -399,7 +399,7 @@ def plots():
         "font.size": 10, "text.color": INK, "axes.labelcolor": INK_2, "axes.edgecolor": GRID,
         "xtick.color": INK_2, "ytick.color": INK_2, "axes.grid": True, "grid.color": GRID,
         "grid.linewidth": 0.8, "axes.spines.top": False, "axes.spines.right": False,
-        "axes.titlesize": 12, "axes.titleweight": "bold", "axes.titlelocation": "left",
+        "axes.titlesize": 12, "axes.titleweight": "normal", "axes.titlelocation": "center", "axes.titlepad": 16,
         "legend.frameon": False,
     })
     takeovers = read_csv("takeover.csv")
@@ -535,9 +535,7 @@ def plot_latency(plt, rows):
     ax.set_xlabel("messages lost between brokers")
     ax.set_ylabel("milliseconds (log scale)")
     ax.legend(loc="upper left")
-    ax.set_title("Time to acknowledge a line as messages are lost", pad=22)
-    ax.text(0, 1.02, "no capacity limit, mean of each percentile over the runs", transform=ax.transAxes,
-            fontsize=9, color=INK_2, va="bottom")
+    ax.set_title("Time to acknowledge a line as messages are lost")
     _save(plt, fig, "latency_vs_loss.png")
 
 
