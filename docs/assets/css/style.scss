@@ -126,8 +126,9 @@ pre.highlight,
   line-height: 1.5;
 }
 
-div.highlight,
-.highlighter-rouge .highlight {
+/* Only the wrapper divs: the <pre> also has class "highlight" and must keep its dark background */
+div.highlighter-rouge,
+div.highlight {
   background: transparent;
 }
 

@@ -18,6 +18,19 @@ DOCS = Path(__file__).resolve().parent.parent / "docs"
 PORT = 8090
 
 
+def custom_css():
+    """docs/assets/css/style.scss without its Jekyll front matter and theme import.
+
+    The rest of that file is plain CSS, so the preview can use it as is.
+    Syntax colours only appear on GitHub, which marks code up with Rouge.
+    """
+    path = DOCS / "assets" / "css" / "style.scss"
+    if not path.exists():
+        return ""
+    text = re.sub(r"^---\n.*?---\n", "", path.read_text(), flags=re.S)
+    return re.sub(r'@import\s+"[^"]*";', "", text)
+
+
 def site_settings():
     """title and description from docs/_config.yml (simple `key: value` lines)."""
     settings = {"title": "", "description": ""}
@@ -74,6 +87,7 @@ PAGE = """<!doctype html>
   hr {{ border: 0; height: 1px; background: #ddd; margin: 24px 0; }}
   #status {{ position: fixed; right: 12px; bottom: 12px; background: #222; color: #fff; font-size: 12px;
              padding: 4px 10px; border-radius: 4px; opacity: 0; transition: opacity .3s; }}
+  /*custom*/{custom}
   @media (max-width: 760px) {{
     body {{ padding: 24px 16px; }}
     .wrapper {{ display: block; }}
@@ -128,7 +142,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             settings = site_settings()
-            body = PAGE.format(title=settings["title"], description=settings["description"]).encode()
+            body = PAGE.format(title=settings["title"], description=settings["description"],
+                               custom="").replace("/*custom*/", custom_css()).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

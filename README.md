@@ -1,5 +1,7 @@
 # Distributed Log Pipeline
 
+**Write-up:** [How it works, and how it connects to distributed systems concepts](https://arinaalibayeva.github.io/distributed-log-pipeline/)
+
 A small Kafka-style log pipeline in Python. Three fake services (`login`, `search`, `upload`) send log lines to a cluster of three brokers. Consumers read the stored lines to print alerts and archive them.
 
 ## What it does
