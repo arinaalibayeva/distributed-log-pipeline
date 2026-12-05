@@ -1,0 +1,163 @@
+---
+---
+
+@import "{{ site.theme }}";
+
+/* Make the dark box on the left smaller, and let it scroll on its own
+   if the contents list is taller than the window */
+@media screen and (min-width: 961px) {
+  header {
+    width: 190px;
+    padding: 18px 16px 14px 24px;
+    max-height: calc(100vh - 60px);
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+}
+
+h1.header {
+  font-size: 20px;
+  margin-bottom: 4px;
+}
+
+p.header {
+  font-size: 13px;
+  margin: 0 0 12px;
+}
+
+/* Smaller "View On GitHub" button */
+header ul {
+  margin: 0;
+}
+
+header li {
+  width: auto;
+  height: auto;
+  margin-bottom: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: #3a3a3a;
+  border: 1px solid #555;
+  box-shadow: none;
+}
+
+header li:hover {
+  background: #4a4a4a;
+}
+
+a.buttons {
+  height: auto;
+  padding: 0 0 0 18px;
+  background-size: 12px;
+  background-position: left center;
+}
+
+/* Contents list */
+nav.toc {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #333;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+nav.toc .toc-title {
+  margin: 0 0 8px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #888;
+}
+
+nav.toc a {
+  display: block;
+  padding: 4px 0 4px 8px;
+  border-left: 2px solid transparent;
+  color: #bbb;
+  text-decoration: none;
+}
+
+nav.toc a:hover {
+  color: #fff;
+}
+
+nav.toc a.active {
+  color: #fff;
+  border-left-color: #AF0011;
+}
+
+/* Leave room above a heading when jumping to it from the contents */
+section h2 {
+  scroll-margin-top: 20px;
+}
+
+/* On narrow screens the box sits at the top of the page, so the
+   contents list goes in a row there */
+@media screen and (max-width: 960px) {
+  header {
+    padding-right: 20px;
+  }
+
+  header ul {
+    position: static;
+  }
+
+  nav.toc a {
+    display: inline-block;
+    margin-right: 10px;
+  }
+
+  nav.toc a.active {
+    border-left-color: transparent;
+  }
+}
+
+/* Code blocks: a dark theme with coloured syntax (One Dark colours).
+   GitHub Pages marks up code with Rouge, which uses these class names. */
+pre,
+pre.highlight,
+.highlight pre {
+  background: #282c34;
+  border: none;
+  border-radius: 6px;
+  padding: 14px 16px;
+  color: #abb2bf;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+div.highlight,
+.highlighter-rouge .highlight {
+  background: transparent;
+}
+
+pre code {
+  color: inherit;
+  background: none;
+  padding: 0;
+}
+
+.highlight .c, .highlight .c1, .highlight .cm, .highlight .cs, .highlight .cd { color: #7f848e; font-style: italic; font-weight: normal; }
+.highlight .k, .highlight .kn, .highlight .kd, .highlight .kr, .highlight .kp, .highlight .ow { color: #c678dd; font-weight: normal; }
+.highlight .kc { color: #d19a66; font-weight: normal; }
+.highlight .s, .highlight .s1, .highlight .s2, .highlight .sa, .highlight .sb, .highlight .sc, .highlight .sd, .highlight .se, .highlight .sh, .highlight .sx { color: #98c379; font-weight: normal; }
+.highlight .si { color: #e06c75; }
+.highlight .m, .highlight .mi, .highlight .mf, .highlight .mh, .highlight .mo, .highlight .il { color: #d19a66; }
+.highlight .nf, .highlight .fm { color: #61afef; font-weight: normal; }
+.highlight .nc, .highlight .nn { color: #e5c07b; font-weight: normal; }
+.highlight .nb, .highlight .bp { color: #e5c07b; }
+.highlight .nd { color: #61afef; }
+.highlight .ne { color: #e06c75; font-weight: normal; }
+.highlight .o { color: #56b6c2; font-weight: normal; }
+.highlight .n, .highlight .nx, .highlight .nv, .highlight .p, .highlight .w { color: #abb2bf; }
+.highlight .err { color: #e06c75; background: none; }
+
+/* File and function names written inside sentences */
+p code,
+li code,
+td code {
+  background: #efeee9;
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 13px;
+}
