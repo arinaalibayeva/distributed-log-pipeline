@@ -104,6 +104,17 @@ python scripts/measure.py                 # about 30-45 minutes; --quick for a s
 
 It crashes the login leader 20 times while producers send 5 lines a second each, timing how long until another broker leads and until a line is accepted again, and recording how many lines pile up and when the backlog is gone. Then it runs 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, with and without the capacity limit, recording throughput, acknowledgement latency and leader changes. Results, graphs and a summary land in `results/`.
 
+## Limitations
+
+- **Logs live in memory.** A crashed broker comes back empty on purpose and copies what it missed, but if all three brokers stop, every line is gone. Only the archive files on disk remain, and `start_cluster.sh` clears them on the next start.
+- **If two brokers crash before either has caught up again, a partition waits for an operator.** It doesn't guess which lines were lost, like Kafka with unclean leader election turned off.
+- **The cluster is fixed at three brokers.** The broker addresses and each partition's preferred leaders are set in `broker/config.py`, and brokers can't be added or removed while it runs.
+- **Everything runs on one machine.** The brokers are separate processes talking over HTTP on localhost, so network failures are simulated: the chaos commands drop or delay messages inside the brokers rather than on a real network.
+- **Injected message loss and delay only affect messages between brokers.** Producers and consumers always reach the brokers that are up.
+- **Broker capacity is simulated** with a fixed wait per line (8 lines a second), so the cluster overloads at demo speeds. The measurements also run without the limit.
+- **Producers keep unsent lines in memory.** A producer that crashes loses the lines it hadn't sent yet, and the alert consumer starts from the beginning of each log when it restarts.
+- **There is no authentication.** Anyone who can reach the ports can send lines or use the chaos commands.
+
 ## Tests
 
 ```bash

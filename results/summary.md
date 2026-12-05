@@ -4,12 +4,12 @@
 
 | | median | fastest | slowest |
 |---|---|---|---|
-| another broker leads (s after the kill) | 1.97 | 1.92 | 2.02 |
-| a line is accepted again (s after the kill) | 2.13 | 2.05 | 2.27 |
-| login lines waiting at the peak | 25 | 25 | 26 |
-| search lines waiting at the peak | 15 | 15 | 15 |
-| login handed back (s after the restart) | 5.525 | 5.47 | 5.66 |
-| both backlogs gone (s after the restart) | 15.57 | 15.32 | 16.34 |
+| another broker leads (s after the kill) | 1.97 | 1.93 | 2.02 |
+| a line is accepted again (s after the kill) | 2.22 | 2.09 | 2.37 |
+| login lines waiting at the peak | 25 | 25 | 28 |
+| search lines waiting at the peak | 15 | 14 | 17 |
+| login handed back (s after the restart) | 5.66 | 5.49 | 6.27 |
+| both backlogs gone (s after the restart) | 16.88 | 15.34 | 23.08 |
 
 ## Message loss between brokers
 
