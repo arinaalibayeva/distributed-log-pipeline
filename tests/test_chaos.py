@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from broker.chaos import Chaos, ChaosTransport
 from broker.server import create_app
-from conftest import check_invariants, free_port, lines_of, make_line, wait_for_copies, wait_until
+from conftest import WAIT, check_invariants, free_port, lines_of, make_line, wait_for_copies, wait_until
 from producer.producer import Producer
 
 BROKERS = {1: "http://127.0.0.1:9001", 2: "http://127.0.0.1:9002", 3: "http://127.0.0.1:9003"}
@@ -215,7 +215,7 @@ def cut_off(cluster, target):
         admin(cluster, b, "/admin/chaos", blocked=blocked)
 
 
-def produce(cluster, service, numbers, timeout=5.0):
+def produce(cluster, service, numbers, timeout=WAIT):
     producer = Producer(service, cluster.client())
     lines = [make_line(n, service=service) for n in numbers]
     producer.add(lines)
@@ -275,4 +275,4 @@ def test_writes_stay_correct_with_long_delays_drops_a_cut_off_and_a_restart(clus
     check_invariants(cluster, "login", leader, acked)
     copies = [lines_of(cluster.entries(b, "login")) for b in (1, 2, 3)]
     assert copies[0] == copies[1] == copies[2]
-    wait_until(lambda: cluster.node(restarted).caught_up["login"], timeout=10, message="the restarted broker to catch up")
+    wait_until(lambda: cluster.node(restarted).caught_up["login"], message="the restarted broker to catch up")

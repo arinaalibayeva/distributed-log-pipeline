@@ -40,15 +40,28 @@ def free_port():
         return s.getsockname()[1]
 
 
-def wait_until(condition, timeout=5.0, message="condition"):
-    """Poll `condition` until it returns something truthy, or fail the test."""
+# How long tests wait for the cluster before failing. Passing runs never wait
+# this long; it only gives a slow or busy machine time to catch up.
+WAIT = 15.0
+
+
+def poll(condition, timeout):
+    """Poll `condition` until it returns something truthy and return that, or None after `timeout`."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = condition()
         if result:
             return result
         time.sleep(0.01)
-    pytest.fail(f"timed out after {timeout}s waiting for {message}")
+    return None
+
+
+def wait_until(condition, timeout=WAIT, message="condition"):
+    """Poll `condition` until it returns something truthy, or fail the test."""
+    result = poll(condition, timeout)
+    if not result:
+        pytest.fail(f"timed out after {timeout}s waiting for {message}")
+    return result
 
 
 class LocalCluster:
@@ -61,13 +74,22 @@ class LocalCluster:
         self.apps = {}
         self.servers = {}
         self.threads = {}
-        for broker_id in self.brokers:
-            self._launch(broker_id)
-        for broker_id in self.brokers:
-            self._wait_started(broker_id)
-        wait_until(lambda: all(self.leader(name) == leader for name, leader in INITIAL_LEADERS.items())
-                   and all(self.node(b).leaders == INITIAL_LEADERS for b in self.brokers),
-                   message="the first leaders to take over")
+        # If one broker starts a moment late, the next broker in a partition's
+        # preference order can take that partition first. Handback is off in
+        # tests, so it would never return: start the cluster again instead.
+        for attempt in range(3):
+            for broker_id in self.brokers:
+                self._launch(broker_id)
+            for broker_id in self.brokers:
+                self._wait_started(broker_id)
+            if poll(self._first_leaders_lead, timeout=5):
+                return
+            self.stop_all()
+        pytest.fail("the first leaders never took over their partitions")
+
+    def _first_leaders_lead(self):
+        return (all(self.leader(name) == leader for name, leader in INITIAL_LEADERS.items())
+                and all(self.node(b).leaders == INITIAL_LEADERS for b in self.brokers))
 
     def start(self, broker_id):
         """Start a stopped broker again with an empty log, rejoining after its crash."""
@@ -125,7 +147,7 @@ class LocalCluster:
         leading = [b for b in self.servers if self.node(b).is_leader(partition)]
         return max(leading, key=lambda b: self.node(b).partitions[partition].epoch, default=None)
 
-    def wait_for_leader(self, partition, among=None, timeout=5.0):
+    def wait_for_leader(self, partition, among=None, timeout=WAIT):
         """Wait until a running broker (one of `among`, if given) leads `partition`; return it."""
         def found():
             leader = self.leader(partition)

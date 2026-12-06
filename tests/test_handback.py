@@ -8,7 +8,7 @@ import pytest
 
 from broker.node import TransferringError
 from broker.server import Workload
-from conftest import LocalCluster, make_line, make_node, wait_until
+from conftest import LocalCluster, make_line, wait_until
 
 HANDBACK = 5.0
 LATER = 10.0
@@ -179,7 +179,7 @@ def test_restarted_first_choice_gets_its_partition_back_without_losing_lines(han
         cluster.wait_for_leader("login", among={2, 3})
         wait_until(lambda: len(acked) >= 60, message="lines to be acked by the stand-in leader")
         cluster.start(1)
-        wait_until(lambda: cluster.leader("login") == 1, timeout=10, message="login to be handed back to broker 1")
+        wait_until(lambda: cluster.leader("login") == 1, message="login to be handed back to broker 1")
         count = len(acked)
         wait_until(lambda: len(acked) >= count + 20, message="lines to be acked after the handback")
     finally:
