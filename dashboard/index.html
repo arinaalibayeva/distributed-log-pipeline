@@ -3,28 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Log Pipeline</title>
+<title>Distributed Log Pipeline</title>
 <style>
   :root {
     --bg: #f4f5f7; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
     --leader: #2563eb; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
-    --leader-bg: #eff4ff; --warn-bg: #fff7e6; --bad-bg: #fee2e2; --down-bg: #eef0f3;
+    --warn-bg: #fff7e6; --bad-bg: #fee2e2; --down-bg: #eef0f3;
     --b1: #2a78d6; --b2: #eb6834; --b3: #1baf7a; --band: rgba(217, 119, 6, 0.08);
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #101318; --panel: #191e27; --text: #e6e9ef; --muted: #8b93a3; --line: #2a303c;
       --leader: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
-      --leader-bg: #17233a; --warn-bg: #2e2612; --bad-bg: #3b1a1a; --down-bg: #15181f;
+      --warn-bg: #2e2612; --bad-bg: #3b1a1a; --down-bg: #15181f;
       --b1: #3987e5; --b2: #d95926; --b3: #199e70; --band: rgba(251, 191, 36, 0.07);
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
-  /* On a normal screen the page is exactly as tall as the window: the broker
-     grid's rows share the space, and nothing scrolls. Small windows fall back
-     to a page that scrolls (see the end of this style sheet). */
-  .app { display: flex; flex-direction: column; gap: 20px; padding: 20px 24px; height: 100vh; }
+  [hidden] { display: none !important; }
+  /* The page grows to fit the broker grid, so every box shows all it holds,
+     and scrolls if the window is shorter than that. */
+  .app { display: flex; flex-direction: column; gap: 20px; padding: 20px 24px; min-height: 100vh; }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
   .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; }
   .muted { color: var(--muted); }
@@ -32,51 +32,51 @@
 
   /* Top bar */
   .top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-  .top h1 { font-size: 22px; margin: 0; margin-right: auto; }
+  .top h1 { font-size: 17px; margin: 0; margin-right: auto; }
   .health { font-weight: 600; display: flex; align-items: center; gap: 8px; }
   .health::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
   .health.good { color: var(--ok); } .health.trouble { color: var(--warn); }
   .paused-banner { background: var(--warn-bg); color: var(--warn); font-weight: 600;
                    padding: 8px 14px; border-radius: 8px; }
-  .feedback { min-height: 1.4em; font-size: 14px; }
-  .feedback.ok { color: var(--ok); } .feedback.failed { color: var(--bad); }
+  .feedback { min-height: 1.4em; font-size: 14px; color: var(--bad); }
 
   /* Buttons */
   button { font: inherit; font-size: 14px; font-weight: 600; padding: 6px 14px; border-radius: 7px;
            border: 1px solid currentColor; background: transparent; color: var(--text); cursor: pointer; }
-  button.kill { color: var(--bad); } button.restart { color: var(--ok); } button.cut { color: var(--warn); }
+  /* Color means something needs attention, so only the destructive button has one */
+  button.kill { color: var(--bad); }
   button.small { font-size: 13px; padding: 4px 10px; }
   button:hover:not(:disabled) { background: var(--bg); }
   button:disabled { color: var(--muted); opacity: 0.45; cursor: default; }
   .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 
   /* The cluster grid on the left, the producers on the right */
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: minmax(0, 1fr);
-            gap: 20px; flex: 1; min-height: 0; }
-  .cluster-panel { display: flex; flex-direction: column; min-height: 0; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; }
+  .cluster-panel { display: flex; flex-direction: column; }
 
   /* Cluster grid */
   .cluster { display: grid; grid-template-columns: 130px repeat(3, minmax(0, 1fr));
-             grid-template-rows: auto repeat(3, minmax(0, 1fr)); gap: 10px; flex: 1; min-height: 0; }
+             gap: 10px; }
   .contents { display: contents; }
   .head { display: flex; flex-direction: column; gap: 8px; }
   .head .title { display: flex; justify-content: space-between; align-items: center; font-size: 17px; font-weight: 700; }
   .pill { font-size: 13px; font-weight: 700; }
-  .pill.up { color: var(--ok); } .pill.cutoff, .pill.unreachable { color: var(--warn); } .pill.down { color: var(--bad); }
+  .pill.up { color: var(--muted); } .pill.cutoff, .pill.unreachable { color: var(--warn); } .pill.down { color: var(--bad); }
   .rowname { display: flex; flex-direction: column; justify-content: center; gap: 4px; }
   .rowname .name { font-size: 17px; font-weight: 700; }
   .rowname .note { font-size: 13px; color: var(--muted); }
   .rowname.noleader { background: var(--bad-bg); }
   .rowname.noleader .note { color: var(--bad); font-weight: 600; }
   .newleader { color: var(--leader); font-weight: 700; }
-  .cell { min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 6px; transition: box-shadow 0.3s; }
+  .cell { min-height: 150px; overflow: hidden; display: flex; flex-direction: column; gap: 6px; transition: box-shadow 0.3s; }
   .cell .role { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
   .cell .state { font-size: 18px; font-weight: 700; }
   .cell .detail { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .cell.leader { border: 2px solid var(--leader); background: var(--leader-bg); }
-  .cell.leader .role, .cell.leader .state { color: var(--leader); }
+  /* Only the frame marks the leader; its text stays grey like the rest */
+  .cell.leader { border: 2px solid var(--leader); }
+  .cell.leader .state { color: var(--muted); }
   .cell.flash { box-shadow: 0 0 0 5px color-mix(in srgb, var(--leader) 35%, transparent); }
-  .cell.synced .state { color: var(--ok); }
+  .cell.synced .state { color: var(--muted); }
   .cell.behind { background: var(--warn-bg); }
   .cell.behind .state { color: var(--warn); }
   .cell.isdown { background: var(--down-bg); color: var(--muted); justify-content: center; align-items: center; }
@@ -92,7 +92,7 @@
 
   /* Producers */
   .rows { display: flex; flex-direction: column; gap: 10px; }
-  .producer { display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+  .producer { display: grid; grid-template-columns: 60px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
               padding-bottom: 10px; border-bottom: 1px solid var(--line); }
   .producer:last-child { border-bottom: none; padding-bottom: 0; }
   .producer .name { font-weight: 700; }
@@ -100,16 +100,20 @@
   .waiting { color: var(--warn); font-weight: 700; }
 
   /* Right column: producers, and below them the timeline, which gets the
-     rest of the column and scrolls on its own. */
-  .side { display: flex; flex-direction: column; gap: 20px; min-width: 0; min-height: 0; }
-  .side .timeline { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
-  .feed { display: flex; flex-direction: column; gap: 6px; font-size: 14px; overflow-y: auto; flex: 1 1 0; min-height: 0; }
-  .feed .item { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; }
+     rest of the column and scrolls on its own. `contain: size` stops a long
+     timeline from making the column (and so the broker grid) taller. */
+  .side { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+  .side .timeline { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; }
+  .feed { display: flex; flex-direction: column; gap: 4px; font-size: 13px; overflow-y: auto; flex: 1 1 0;
+          min-height: 0; contain: size; }
+  /* Each event in plain text; a symbol in its own column shows what kind it is */
+  .feed .item { display: grid; grid-template-columns: 58px 14px minmax(0, 1fr); gap: 6px; }
   .feed .when { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .feed .icon { text-align: center; font-weight: 700; }
   .kind-action { color: var(--muted); }
   .kind-down { color: var(--bad); }
   .kind-up, .kind-sync { color: var(--ok); }
-  .kind-leader { color: var(--leader); font-weight: 600; }
+  .kind-leader { color: var(--leader); }
   .seg { display: flex; }
   .seg button { border-color: var(--line); border-radius: 0; margin-left: -1px; padding: 6px 12px; }
   .seg button:first-child { border-radius: 7px 0 0 7px; margin-left: 0; }
@@ -123,7 +127,7 @@
   .cell .standin { font-size: 12px; color: var(--warn); font-weight: 600; }
   .load { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted);
           font-variant-numeric: tabular-nums; }
-  .load .bar div { background: var(--ok); }
+  .load .bar div { background: var(--muted); }
   .load.busy .bar div { background: var(--warn); }
   .load.full .bar div { background: var(--bad); }
   .load.full .text { color: var(--bad); font-weight: 600; }
@@ -160,17 +164,11 @@
   .legend { display: flex; gap: 14px; font-size: 13px; color: var(--muted); }
   .legend span::before { content: ""; display: inline-block; width: 12px; height: 3px; border-radius: 2px;
                          margin-right: 5px; vertical-align: middle; background: var(--swatch); }
-  button.storm-run { color: var(--bad); }
 
-  @media (max-width: 1200px), (max-height: 760px) {
-    .app { height: auto; min-height: 100vh; }
-    .layout { flex: none; grid-template-rows: none; }
-    .cluster { flex: none; grid-template-rows: none; }
-    .cell { min-height: 150px; }
-    .side .timeline, .feed { flex: none; }
-  }
   @media (max-width: 1200px) {
     .layout { grid-template-columns: minmax(0, 1fr); }
+    .side .timeline, .feed { flex: none; }
+    .feed { contain: none; max-height: 400px; }
   }
   @media (max-width: 1000px) {
     .storm .body { grid-template-columns: minmax(0, 1fr); }
@@ -187,7 +185,7 @@
 <body>
 <div class="app">
   <div class="top">
-    <h1>Distributed log pipeline</h1>
+    <h1>Distributed Log Pipeline</h1>
     <span class="health good" id="health">healthy</span>
     <span class="feedback" id="feedback"></span>
     <button id="pause">Pause view</button>
@@ -200,16 +198,13 @@
     <div class="seg" id="drop"></div>
     <span>Delay them (up to 60 s):</span>
     <div class="seg" id="delay"></div>
-    <button class="restart" id="heal">Heal network</button>
+    <button id="heal">Heal network</button>
     <span class="stats" id="msgstats"></span>
   </section>
 
   <section class="panel storm" id="storm">
     <div class="bar-row">
       <span class="label" id="storm-title">Chaos tests</span>
-      <span class="muted" id="storm-about">About a minute of lost and delayed messages (some by a minute) plus either
-        crashes or a shifting network, then a check that everything returns to normal. That takes about 2 minutes,
-        mostly producers sending the lines that piled up.</span>
       <span class="result" id="storm-result"></span>
       <span class="buttons" id="storm-buttons"></span>
     </div>
@@ -289,16 +284,15 @@ function leaderOf(name, brokers) {
 }
 
 let feedbackTimer = null;
-function tell(message, ok) {
+function tell(message) {
   feedback.textContent = message;
-  feedback.className = "feedback " + (ok ? "ok" : "failed");
   clearTimeout(feedbackTimer);
   feedbackTimer = setTimeout(() => { feedback.textContent = ""; }, 5000);
 }
 
-// Send one control request, showing it as pending on `button`, then report
-// how it went and refresh the view.
-async function act(button, path, body, done) {
+// Send one control request, showing it as pending on `button`, then refresh
+// the view. Only problems are reported: a working click shows in the view.
+async function act(button, path, body) {
   const label = button.textContent;
   button.disabled = true;
   button.pending = true;
@@ -311,13 +305,13 @@ async function act(button, path, body, done) {
     });
     const reply = await response.json().catch(() => ({}));
     if (!response.ok) {
-      tell(`Failed: ${reply.detail || response.status}`, false);
+      tell(`Failed: ${reply.detail || response.status}`);
     } else {
       const skipped = Object.entries(reply.brokers || {}).filter(([, settings]) => settings === null).map(([id]) => id);
-      tell(done + (skipped.length ? ` (broker ${skipped.join(", ")} is down and was skipped)` : ""), true);
+      if (skipped.length) tell(`Broker ${skipped.join(", ")} is down and was skipped`);
     }
   } catch (error) {
-    tell("Failed: dashboard server not reachable", false);
+    tell("Failed: dashboard server not reachable");
   } finally {
     button.pending = false;
     button.disabled = false;  // the refresh below disables it again if it doesn't apply
@@ -329,20 +323,19 @@ async function act(button, path, body, done) {
 const dropButtons = DROP_RATES.map(rate => {
   const percent = `${Math.round(rate * 100)}%`;
   const button = el("button", "", percent);
-  button.onclick = () => act(button, "/chaos/drop", { rate }, `Brokers now lose ${percent} of their messages`);
+  button.onclick = () => act(button, "/chaos/drop", { rate });
   document.getElementById("drop").append(button);
   return button;
 });
 const delayButtons = DELAY_RATES.map(rate => {
   const percent = rate ? `${Math.round(rate * 100)}%` : "off";
   const button = el("button", "", percent);
-  button.onclick = () => act(button, "/chaos/delay", { rate, max_delay: MAX_DELAY },
-    rate ? `Brokers now delay ${percent} of their messages by up to ${MAX_DELAY} s` : "Brokers stopped delaying messages");
+  button.onclick = () => act(button, "/chaos/delay", { rate, max_delay: MAX_DELAY });
   document.getElementById("delay").append(button);
   return button;
 });
 const healButton = document.getElementById("heal");
-healButton.onclick = () => act(healButton, "/chaos/heal", null, "Network healed");
+healButton.onclick = () => act(healButton, "/chaos/heal", null);
 
 const pauseButton = document.getElementById("pause");
 pauseButton.onclick = () => {
@@ -364,14 +357,14 @@ function brokerHeader(id) {
   const pill = el("span", "pill");
   title.append(el("span", "", `Broker ${id}`), pill);
   const kill = el("button", "kill", "Kill");
-  kill.onclick = () => act(kill, `/brokers/${id}/kill`, null, `Killed broker ${id}`);
-  const restart = el("button", "restart", "Restart");
-  restart.onclick = () => act(restart, `/brokers/${id}/restart`, null, `Restarted broker ${id}`);
+  kill.onclick = () => act(kill, `/brokers/${id}/kill`, null);
+  const restart = el("button", "", "Restart");
+  restart.onclick = () => act(restart, `/brokers/${id}/restart`, null);
   // One button that cuts the broker off, or reconnects it when it is cut off.
-  const link = el("button", "cut", "Cut off");
+  const link = el("button", "", "Cut off");
   link.onclick = () => link.reconnects
-    ? act(link, `/chaos/reconnect/${id}`, null, `Reconnected broker ${id}`)
-    : act(link, `/chaos/cut-off/${id}`, null, `Cut off broker ${id}`);
+    ? act(link, `/chaos/reconnect/${id}`, null)
+    : act(link, `/chaos/cut-off/${id}`, null);
   const buttons = el("div", "buttons");
   buttons.append(kill, restart, link);
   // How busy the broker is: lines it stores a second, against its capacity.
@@ -439,7 +432,6 @@ function updateHeader(id, data) {
   setDisabled(header.restart, running);
   header.link.reconnects = !!networkBreak(id, data);
   if (!header.link.pending) header.link.textContent = header.link.reconnects ? "Reconnect" : "Cut off";
-  header.link.className = header.link.reconnects ? "restart" : "cut";
   setDisabled(header.link, !state && !header.link.reconnects);
 }
 
@@ -535,12 +527,6 @@ function renderCluster(data, ids, leaders) {
     }
   }
   rows.replaceChildren(...cells);
-  // On a short screen a leader's cell can't fit all its lines: drop the
-  // oldest ones rather than cutting a line in half.
-  for (const lines of rows.querySelectorAll(".cell .lines")) {
-    const cell = lines.parentElement;
-    while (lines.children.length > 1 && cell.scrollHeight > cell.clientHeight) lines.firstElementChild.remove();
-  }
 }
 
 // ----- Network -----
@@ -553,8 +539,9 @@ function updateNetwork(data, ids) {
   const delayRate = Math.max(0, ...up.map(id => data.brokers[id].chaos.delay_rate || 0));
   delayButtons.forEach((button, i) => button.classList.toggle("active", DELAY_RATES[i] === delayRate));
   const sum = key => up.reduce((total, id) => total + ((data.brokers[id].messages || {})[key] || 0), 0);
-  document.getElementById("msgstats").textContent =
-    `${number(sum("dropped"))} lost · ${number(sum("delayed"))} delayed · ${number(sum("late_in_flight"))} late ones on their way`;
+  const late = sum("late_in_flight");
+  document.getElementById("msgstats").textContent = `${number(sum("dropped"))} lost · ${number(sum("delayed"))} delayed`
+    + (late ? ` · ${number(late)} late ones on their way` : "");
   const trouble = [];
   if (rate) trouble.push(`losing ${Math.round(rate * 100)}% of messages`);
   if (delayRate) trouble.push(`delaying ${Math.round(delayRate * 100)}% of messages`);
@@ -575,8 +562,8 @@ function producerRow(service) {
   info.append(stats, where);
   const toggle = el("button", "small", "Pause");
   toggle.onclick = () => toggle.resumes
-    ? act(toggle, `/producers/${service}/resume`, null, `Resumed the ${service} producer`)
-    : act(toggle, `/producers/${service}/pause`, null, `Paused the ${service} producer`);
+    ? act(toggle, `/producers/${service}/resume`, null)
+    : act(toggle, `/producers/${service}/pause`, null);
   const buttons = el("div", "buttons");
   buttons.append(toggle);
   row.append(el("div", "name", service), info, buttons);
@@ -595,7 +582,7 @@ function renderProducers(data) {
     } else {
       const sent = status.sent_per_s !== undefined
         ? ` · ${status.sent_per_s.toFixed(1)}/s of ${status.rate}/s` : "";
-      const oldest = status.oldest_waiting_s >= 1 ? ` · oldest ${Math.round(status.oldest_waiting_s)} s old` : "";
+      const oldest = status.oldest_waiting_s >= 1 ? ` · oldest ${Math.round(status.oldest_waiting_s)} s` : "";
       row.stats.replaceChildren(el("div", "num", `${number(status.acked)} acked${sent}`),
         status.waiting > 0 ? el("div", "waiting num", `${number(status.waiting)} waiting${oldest}`)
                            : el("div", "muted", "nothing waiting"));
@@ -610,8 +597,8 @@ function renderProducers(data) {
 // ----- Chaos test -----
 
 const stormButtons = {};  // scenario -> its Run button, built once the server says which exist
-const stopButton = el("button", "restart", "Stop chaos test");
-stopButton.onclick = () => act(stopButton, "/chaos/storm/stop", null, "Stopped the chaos test and healed the network");
+const stopButton = el("button", "", "Stop chaos test");
+stopButton.onclick = () => act(stopButton, "/chaos/storm/stop", null);
 document.getElementById("storm-buttons").append(stopButton);
 const SVG = "http://www.w3.org/2000/svg";
 const charts = {};  // partition -> chart parts, built once
@@ -632,8 +619,8 @@ function renderStorm(data, ids) {
   const running = storm.phase === "chaos" || storm.phase === "recovering";
   for (const [key, title] of Object.entries(storm.scenarios)) {
     if (!stormButtons[key]) {
-      const button = stormButtons[key] = el("button", "storm-run", `Run: ${title.toLowerCase()}`);
-      button.onclick = () => act(button, "/chaos/storm/start", { scenario: key }, `Started the chaos test: ${title.toLowerCase()}`);
+      const button = stormButtons[key] = el("button", "", `Run: ${title.toLowerCase()}`);
+      button.onclick = () => act(button, "/chaos/storm/start", { scenario: key });
       stopButton.before(button);
     }
     stormButtons[key].hidden = running;
@@ -641,7 +628,6 @@ function renderStorm(data, ids) {
   }
   stopButton.hidden = !running;
   document.getElementById("storm-title").textContent = storm.title ? `Chaos test: ${storm.title}` : "Chaos tests";
-  document.getElementById("storm-about").hidden = storm.phase !== "idle";
   const result = document.getElementById("storm-result");
   result.className = "result " + storm.phase;
   if (storm.phase === "idle") {
@@ -831,12 +817,18 @@ async function loadAllEvents() {
   }
 }
 
+// A symbol for each kind of event (dashboard/events.py), and its meaning on hover
+const EVENT_ICONS = { down: "✕", up: "✓", sync: "✓", leader: "★", action: "›" };
+const EVENT_KINDS = { down: "a failure", up: "a recovery", sync: "a recovery", leader: "a leader change", action: "your click" };
+
 function renderEvents(data) {
   mergeEvents(data.events);
   const all = [...seenEvents.values()].sort((a, b) => b.id - a.id);
   const items = all.map(event => {
     const item = el("div", "item");
-    item.append(el("span", "when", clock(event.time)), el("span", `kind-${event.kind}`, event.text));
+    item.title = EVENT_KINDS[event.kind] || "";
+    item.append(el("span", "when", clock(event.time)), el("span", `icon kind-${event.kind}`, EVENT_ICONS[event.kind] || "·"),
+                el("span", "", event.text));
     return item;
   });
   const feed = document.getElementById("events");
@@ -876,9 +868,13 @@ function render(data) {
       trouble.push(`${service} producer ${number(status.waiting)} lines behind`);
     }
   }
+  // A short badge; the details are on the page, and the full list is on hover.
   const health = document.getElementById("health");
-  health.textContent = trouble.length ? trouble.join(" · ") : "healthy";
-  health.className = "health " + (trouble.length ? "trouble" : "good");
+  const stormRunning = data.storm.phase === "chaos" || data.storm.phase === "recovering";
+  health.textContent = stormRunning ? "chaos test running"
+    : trouble.length ? `${trouble.length} problem${trouble.length === 1 ? "" : "s"}` : "healthy";
+  health.title = trouble.join("\n");
+  health.className = "health " + (trouble.length || stormRunning ? "trouble" : "good");
 
   renderCluster(data, ids, leaders);
   renderStorm(data, ids);
@@ -895,6 +891,7 @@ async function refresh(force = false) {
   } catch (error) {
     const health = document.getElementById("health");
     health.textContent = "dashboard server not reachable";
+    health.title = "";
     health.className = "health trouble";
   }
 }

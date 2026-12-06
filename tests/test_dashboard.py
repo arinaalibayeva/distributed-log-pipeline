@@ -35,7 +35,7 @@ def test_page_is_served():
     with TestClient(create_app(brokers={})) as client:
         reply = client.get("/")
     assert reply.status_code == 200
-    assert "<title>Log Pipeline</title>" in reply.text
+    assert "<title>Distributed Log Pipeline</title>" in reply.text
 
 
 def test_buttons_need_brokers_started_by_the_dashboard():

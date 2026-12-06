@@ -35,7 +35,7 @@ Alerts print in the terminal. Logs go to `data/logs/` and archived lines to `dat
 
 Each cell is one broker's copy of a partition. The leader has a blue border and shows its latest lines. Followers show whether they are in sync or how many lines behind they are. Each partition's first-choice broker is labelled "first choice", and a leader standing in for it says so. Each broker's header shows how many partitions it leads and how busy it is.
 
-On the right, each producer shows how many lines a second get through (out of the 5 it makes) and, when lines are waiting, how old the oldest one is. Below that, a timeline of what happened, including when a partition is handed back. The badge at the top sums up what's wrong: brokers down, partitions without a leader, network problems, overloaded brokers, stand-in leaders and producers falling behind.
+On the right, each producer shows how many lines a second get through (out of the 5 it makes) and, when lines are waiting, how old the oldest one is. Below that, a timeline of what happened, including when a partition is handed back. The badge at the top says "healthy", how many problems there are, or that a chaos test is running. Hover over it for the list: brokers down, partitions without a leader, network problems, overloaded brokers, stand-in leaders and producers falling behind.
 
 Things to try:
 

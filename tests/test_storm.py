@@ -147,8 +147,8 @@ def test_crash_test_breaks_everything_then_reports_back_to_normal():
     storm = Storm(cluster.ops(), scenarios=FAST, check_every=0.01)
     run(storm, "crashes", lambda s: s.phase in ("normal", "not_recovered"))
     assert storm.phase == "normal"
-    assert storm.result.startswith("Back to normal")
-    assert storm.result.endswith("all 10 acknowledged lines are stored")
+    assert storm.result.startswith("Recovered in")
+    assert storm.result.endswith("all 10 lines kept")
     assert [c[0] for c in cluster.calls] == ["network", "cut_off", "reconnect", "kill", "restart",
                                              "cut_off", "reconnect", "heal"]
     assert cluster.calls[1] == ("cut_off", 1)  # login's leader
@@ -280,7 +280,7 @@ def run_with_archive(result):
 
 def test_chaos_test_passes_only_if_the_archive_matches_the_cluster():
     storm = run_with_archive([])
-    assert storm.phase == "normal" and storm.result.endswith("all 10 acknowledged lines are stored, and archived exactly once")
+    assert storm.phase == "normal" and storm.result.endswith("all 10 lines kept · archived once each")
     storm = run_with_archive(["the login archive holds line a twice"])
     assert storm.phase == "not_recovered"
     assert storm.result == "The archive doesn't match the cluster: the login archive holds line a twice"

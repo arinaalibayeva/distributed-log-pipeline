@@ -456,14 +456,17 @@ class Storm:
                     return
                 late = sum((s or {}).get("messages", {}).get("late_in_flight", 0) for s in states.values())
                 self.phase = "normal"
-                self.result = f"Back to normal {waited:.0f} s after the chaos stopped"
+                # Short, for one line on the dashboard: how long recovery took after
+                # the heal, that every acknowledged line is stored, and that the
+                # archive holds each committed line exactly once.
+                self.result = f"Recovered in {waited:.0f} s"
                 if late:
-                    self.result += f", with {late} delayed messages still on their way"
+                    self.result += f" · {late} late messages still on their way"
                 acked = sum(p["acked"] for p in producers.values() if p and not p.get("stale"))
                 if acked:
-                    self.result += f"; all {acked:,} acknowledged lines are stored"
+                    self.result += f" · all {acked:,} lines kept"
                 if archive == []:
-                    self.result += ", and archived exactly once"
+                    self.result += " · archived once each"
                 ops.event("sync", f"chaos test passed: {self.result[0].lower()}{self.result[1:]}")
                 return
             if waited > self.recovery_limit:

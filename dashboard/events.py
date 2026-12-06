@@ -41,7 +41,8 @@ class EventLog:
         self.failed = {}  # (partition, broker ID) -> handovers that broker reported failing
 
     def add(self, kind, text):
-        """Record an event. `kind` is "action", "down", "up", "leader" or "sync"."""
+        """Record an event. `kind` is "action", "down" (something stopped working,
+        such as a broker or a partition's leader), "up", "leader" or "sync"."""
         # The ID only goes up, so the page can merge what it already has with newer events.
         self.next_id += 1
         self.events.append({"id": self.next_id, "time": self.clock(), "kind": kind, "text": text})
@@ -78,7 +79,7 @@ class EventLog:
                 elif key:
                     self.add("leader", f"broker {key[0]} became {name} leader (epoch {key[1]})")
                 elif previous:
-                    self.add("leader", f"{name} has no leader")
+                    self.add("down", f"{name} has no leader")
                 self.leaders[name] = key
             for b, state in states.items():
                 failed = state["partitions"][name].get("failed_handovers", 0) if state else None
