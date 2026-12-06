@@ -55,6 +55,7 @@ class Partition:
         self.name = name
         self.entries = []
         self.msg_ids = {}  # msg_id -> offset, for rejecting duplicates
+        self.markers = []  # offsets of new leaders' marker entries, in order
         self.commit_index = -1  # highest committed offset; -1 means none yet
         self.epoch = 0  # increases every time a new leader takes over
 
@@ -89,8 +90,7 @@ class Partition:
         if msg_id in self.msg_ids:
             return self.msg_ids[msg_id]
         offset = len(self.entries)
-        self.entries.append({"offset": offset, "epoch": epoch, "line": line})
-        self.msg_ids[msg_id] = offset
+        self._add({"offset": offset, "epoch": epoch, "line": line})
         return offset
 
     def replicate(self, start, entries, epoch, prev_msg_id=None, prev_epoch=None):
@@ -199,12 +199,16 @@ class Partition:
     def _add(self, entry):
         self.entries.append({"offset": entry["offset"], "epoch": entry["epoch"], "line": entry["line"]})
         self.msg_ids[entry["line"]["msg_id"]] = entry["offset"]
+        if entry["line"].get("marker"):
+            self.markers.append(entry["offset"])
 
     def _truncate_from(self, offset):
         dropped = self.entries[offset:]
         del self.entries[offset:]
         for entry in dropped:
             del self.msg_ids[entry["line"]["msg_id"]]
+        while self.markers and self.markers[-1] >= offset:
+            self.markers.pop()
         return len(dropped)
 
     def read(self, start=0):

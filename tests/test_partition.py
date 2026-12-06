@@ -384,3 +384,18 @@ def test_a_marker_is_an_entry_readers_can_tell_apart_from_log_lines():
     assert [is_marker(e) for e in p.entries] == [False, True]
     assert p.entries[1]["line"]["msg_id"] == "login-epoch-3"
     assert p.append(marker_line("login", 3, leader=2), epoch=3) == 1  # stored once
+
+
+def test_marker_offsets_are_kept_as_entries_come_and_go():
+    p = Partition("login")
+    p.append(make_entry(0)["line"])
+    p.append(marker_line("login", 1, leader=2), epoch=1)
+    p.append(make_entry(2)["line"], epoch=1)
+    assert p.markers == [1]
+    # Copied entries are tracked too, and a replaced tail takes its markers with it
+    p.replicate(3, [{"offset": 3, "epoch": 2, "line": marker_line("login", 2, leader=3)}], epoch=2,
+                prev_msg_id=p.entries[2]["line"]["msg_id"], prev_epoch=1)
+    assert p.markers == [1, 3]
+    p.adopt(2, [make_entry(2, msg="other")])
+    assert p.markers == [1]
+    assert p.markers == [e["offset"] for e in p.entries if is_marker(e)]
