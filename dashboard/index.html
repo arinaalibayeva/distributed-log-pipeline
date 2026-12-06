@@ -478,7 +478,11 @@ function copyCell(copy, status, leader, isLeader, flashing, inSync, firstChoice)
     cell.append(el("div", "state", status));
     return cell;
   }
-  const details = `${number(copy.length)} lines · ${number(copy.commit_index + 1)} committed · epoch ${copy.epoch}`;
+  // Lines leave out new leaders' marker entries, which take up an offset but aren't log lines.
+  const markers = copy.markers || [];
+  const committedMarkers = markers.filter(offset => offset <= copy.commit_index).length;
+  const details = `${number(copy.length - markers.length)} lines · ${number(copy.commit_index + 1 - committedMarkers)} committed`
+    + (markers.length ? ` · ${markers.length} marker${markers.length === 1 ? "" : "s"}` : "") + ` · epoch ${copy.epoch}`;
   if (isLeader) {
     const cell = el("div", "panel cell leader" + (flashing ? " flash" : ""));
     const handing = copy.handing_over_to;

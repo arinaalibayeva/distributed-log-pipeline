@@ -182,6 +182,7 @@ def test_new_leader_commits_inherited_lines_with_a_marker_and_keeps_their_epoch(
     assert nodes[2].partitions["login"].commit_index == 3
     assert nodes[3].partitions["login"].commit_index == 3
     assert log(nodes[3]) == log(nodes[2])
+    assert nodes[2].state()["partitions"]["login"]["markers"] == [3]  # for the dashboard's line counts
 
 
 def test_no_marker_when_every_inherited_line_is_committed():
@@ -232,9 +233,9 @@ def test_new_leader_keeps_its_own_log_when_it_is_more_up_to_date():
 
 def test_newer_epoch_beats_a_longer_log():
     # Broker 3 holds two lines from epoch 0 that were never committed. Broker
-    # 1 holds a line that a later leader (epoch 2) re-marked and committed.
+    # 1 holds a line that a later leader (epoch 2) wrote and committed.
     # The newer history must win even though it is shorter.
-    a, b, c = make_node(1, now=0.0), make_node(2, now=0.0), make_node(3, now=0.0)
+    a, c = make_node(1, now=0.0), make_node(3, now=0.0)
     c.replicate("login", 1, 0, 0, [
         {"offset": 0, "epoch": 0, "line": make_line(0)},
         {"offset": 1, "epoch": 0, "line": make_line(1)},

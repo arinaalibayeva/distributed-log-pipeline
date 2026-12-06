@@ -61,7 +61,7 @@ import secrets
 import time
 
 from broker import config
-from broker.partition import GapError, Partition, StaleEpochError, commit_index_from_lengths, marker_line
+from broker.partition import GapError, Partition, StaleEpochError, commit_index_from_lengths, is_marker, marker_line
 
 
 class NotLeaderError(Exception):
@@ -532,6 +532,9 @@ class BrokerNode:
                     "epoch": partition.epoch,
                     "length": len(partition),
                     "commit_index": partition.commit_index,
+                    # Offsets of new leaders' marker entries, so the dashboard
+                    # can count log lines without them.
+                    "markers": [e["offset"] for e in partition.entries if is_marker(e)],
                     "follower_lengths": self.follower_lengths.get(name),
                     "preferred": self.preference[name][0],
                     "handing_over_to": self.transfers[name][0] if self.transfers[name] else None,

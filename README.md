@@ -132,6 +132,9 @@ broker/      partition log, replication, leader takeover, failure injection, ser
 producer/    fake service that sends log lines
 consumers/   alert and archive consumers
 dashboard/   the web page and its server (it also starts the brokers), and the chaos tests
-scripts/     start_cluster.sh, chaos.py, watch.py
+scripts/     start_cluster.sh, chaos.py, watch.py, measure.py (measurements and graphs),
+             preview_writeup.py (local preview of the write-up page)
+results/     measurement results: CSV files, graphs and summary.md
+docs/        the write-up page, published with GitHub Pages
 tests/       unit tests and tests against three real brokers
 ```
