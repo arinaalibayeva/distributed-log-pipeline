@@ -28,7 +28,7 @@ Event streaming has its own vocabulary, so here are the words that come up most 
 
 ### The goal
 
-I wanted to build a small, Kafka-style log pipeline that replicates every log line across a cluster of servers and keeps accepting writes when one of them crashes, gets cut off from the others, or starts losing and delaying messages. I also wanted to prove it holds up by injecting those failures on purpose and checking that every acknowledged line survives, every copy of the log ends up identical, and no line is ever stored twice.
+I wanted to build a small, Kafka-style log pipeline that replicates every log line across a cluster of servers and keeps accepting writes when one of them crashes, gets cut off from the others, or starts losing and delaying messages. I also wanted to test how well it holds up by injecting those failures on purpose and checking whether every acknowledged line survives, every copy of the log ends up identical, and no line is ever stored twice.
 
 ### The outcome
 
@@ -232,11 +232,11 @@ Each chaos test runs about a minute of failures, while brokers lose 15 to 20% of
 - **Crash and rejoin** cuts off the login leader and reconnects it, kills the search leader and restarts it empty, then cuts off another leader while the restarted broker is still catching up.
 - **Shifting partitions** has no crashes. A leader goes deaf, another is cut off while its producer can still reach it, then it can reach only one of the other two, and at the end random brokers are cut off, made deaf or made mute for a few seconds at a time.
 
-Only one broker is ever fully down or cut off at once. With two down there is no majority, so the cluster stops accepting writes and the producers wait, which is the cost of choosing consistency rather than something a test needs to prove again.
+Only one broker is ever fully down or cut off at once. With two down there is no majority, so the cluster stops accepting writes and the producers wait, which is the cost of choosing consistency.
 
 ### What counts as passing
 
-After the chaos, the test heals the network and waits until the cluster is back to normal: every broker up and following the same leaders, each partition back with its first-choice broker, every copy caught up, and no producer holding unsent lines. Once that holds for 3 checks in a row, it checks two promises:
+After the chaos, the test heals the network and waits until the cluster is back to normal. That means every broker is up and following the same leaders, each partition is back with its first-choice broker, every copy has caught up, and no producer is holding unsent lines. Once that holds for 3 checks in a row, it checks two promises:
 
 - **Nothing acknowledged was lost.** Each leader has committed at least as many lines as its producer was told are stored.
 - **The archive is exact.** The archive files hold every committed line exactly once and in order.
@@ -247,7 +247,7 @@ If the cluster isn't back to normal within 5 minutes, the test fails and says wh
 
 *Figure 3. One crash and rejoin chaos test. The charts show how many lines behind its leader each copy was.*
 
-Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog: producers keep making 5 lines a second through the chaos, and a broker only has about 3 a second to spare for clearing it (it can store 8, and its own producer already sends 5).
+Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog, because producers keep making 5 lines a second through the chaos and a broker only has about 3 a second to spare for clearing it (it can store 8, and its own producer already sends 5).
 
 ### Automated tests
 
@@ -255,7 +255,10 @@ The project also has 279 automated tests that run with `pytest`. Most check one 
 
 ## Results
 
-To put numbers on all this, `scripts/measure.py` starts its own cluster and runs two experiments. In the first, it kills the login leader 20 times while the producers send 5 lines a second each, restarts it 10 seconds later, and times what follows. In the second, it runs the cluster for 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, three times each, with and without the capacity limit of 8 lines a second per broker. In these runs the senders send a new line as soon as the last one is acknowledged.
+I measured the cluster with `scripts/measure.py`, which runs two experiments on its own cluster.
+
+1. **Leader crashes.** It kills the login leader 20 times while each producer sends 5 lines a second, restarts it 10 seconds later, and times what happens.
+2. **Message loss.** It runs the cluster for 30 seconds each at 0%, 10%, 30% and 50% loss between brokers, three times per level. Each level runs with the 8-lines-a-second capacity limit and without it. Here the senders send their next line as soon as the last one is acknowledged, so they go as fast as the cluster allows.
 
 ### How long a takeover takes
 
@@ -263,7 +266,7 @@ To put numbers on all this, `scripts/measure.py` starts its own cluster and runs
 
 *Figure 4. Time until another broker leads, and until a line is accepted again, over 20 crashes of the login leader.*
 
-Across the 20 crashes, another broker was leading after 1.97 seconds at the median, and all 20 fell between 1.93 and 2.02 seconds. The spread is so small because the wait is fixed rather than random: broker 2 always waits 2 seconds, as described in the takeover section. A line was accepted again about a quarter of a second later, at 2.22 seconds. That gap is the two voting rounds, the new leader taking over the log, and the producer finding out where the new leader is.
+A new leader took over after 1.97 seconds at the median, and all 20 crashes fell between 1.93 and 2.02 seconds. The times barely vary because the timeout is fixed, so broker 2 always waits about 2 seconds before asking for votes. The producer got its next line accepted about 0.25 seconds later, at 2.22 seconds. That extra time covers the vote, the new leader taking over the log, and the producer finding the new leader.
 
 ### What the crash costs the producers
 
@@ -271,7 +274,7 @@ Across the 20 crashes, another broker was leading after 1.97 seconds at the medi
 
 *Figure 5. Lines waiting at the login and search producers during the crash with the median takeover.*
 
-While nobody leads login, its lines pile up, about 10 in 2 seconds. They keep piling up after broker 2 takes over, because broker 2 now leads both login and search, which is 10 lines a second for a broker that can store 8. So the search producer starts falling behind too, even though nothing happened to search. The backlog only turns around when broker 1 is back and takes login back, 5.7 seconds after its restart at the median, and both backlogs were gone about 17 seconds after the restart. At the peak 25 login lines and 14 search lines were waiting, and none of them were lost. A takeover keeps every line, but the cluster runs short of capacity until the partition is handed back, which is the trade-off of the preference order from the Architecture section.
+No line was lost, but the crash still costs time. While login has no leader, about 10 of its lines pile up. After the takeover, broker 2 leads both login and search, which means 10 lines a second for a broker that can only store 8. So the backlog keeps growing, and search starts falling behind too, even though nothing happened to search. At the peak, 25 login lines and 14 search lines were waiting. Things only improve once broker 1 restarts and gets login back, 5.7 seconds after its restart, and both backlogs were cleared about 17 seconds after the restart.
 
 ### Throughput when messages are lost
 
@@ -279,7 +282,9 @@ While nobody leads login, its lines pile up, about 10 in 2 seconds. They keep pi
 
 *Figure 6. Throughput as messages between brokers are lost, with and without the capacity limit.*
 
-With the capacity limit on, the cluster handled 23.7 lines a second with no loss, just under its limit of 24, three brokers at 8 lines a second each. At 50% loss it still managed 21.6, about 91% of that. The brokers' own work is the bottleneck here, and retrying lost messages fits into the time a line spends waiting its turn anyway. Without the limit the cluster handled 969 lines a second, and message loss shows up much more. Throughput was unchanged at 10% loss, fell to about 65% at 30% and to 15% at 50%. The senders wait for each acknowledgement before sending the next line, so every line that is slowed down by a lost message holds back the lines behind it.
+With the capacity limit, message loss barely matters. The cluster handled 23.7 lines a second with no loss, close to its maximum of 24 (three brokers at 8 each), and still 21.6 at 50% loss, about 91%. The brokers' own work is the bottleneck, so a retried message mostly fits into time the line would have spent waiting anyway.
+
+Without the limit, the cluster handled 969 lines a second, and loss matters much more. Throughput stayed the same at 10% loss but fell to about 65% at 30% and 15% at 50%. Because each sender waits for an acknowledgement before sending the next line, one slow line holds up everything behind it.
 
 ### Acknowledgement time when messages are lost
 
@@ -287,19 +292,19 @@ With the capacity limit on, the cluster handled 23.7 lines a second with no loss
 
 *Figure 7. Acknowledgement time as messages between brokers are lost, without the capacity limit (log scale).*
 
-This graph is for the cluster without the capacity limit, where the network is the only thing that slows a line down. The median stayed at about 6 milliseconds even at 50% loss, and that comes from majority commit. A line only needs one of its two followers to confirm it, so losing the messages to one of them costs nothing. A line is only held up when the exchanges with both followers fail. Then it waits until the leader sends again, either when the next line arrives or at the next 200-millisecond round, whichever comes first. That is why the slowest lines are slower in steps of roughly one round. The 95th percentile was 213 milliseconds at 50% loss, and the 99th was 481. With the capacity limit on, every line also waits its turn in the broker's queue, so the median is about 250 milliseconds and the 99th percentile at 50% loss is about 0.7 seconds.
+This graph is without the capacity limit, so the network is the only thing slowing a line down. The median stayed at about 6 milliseconds even at 50% loss, thanks to majority commit. A line only needs one of its two followers to confirm it, so losing messages to one follower costs nothing. A line is only delayed when the messages to both followers fail. It then waits for the leader's next attempt, which comes with the next new line or at the next 200-millisecond round. That is what pushes the slowest lines up, to 213 milliseconds at the 95th percentile and 481 at the 99th, at 50% loss.
 
-In none of these runs did leadership change, even at 50% loss. A follower only gives up on its leader after hearing nothing from it for 1.5 seconds, which is unlikely when only half the messages are lost and the leader sends many of them a second.
+With the capacity limit on, each line also waits its turn in the broker's queue. That raises the median to about 250 milliseconds and the 99th percentile at 50% loss to about 0.7 seconds.
+
+Leadership never changed in any of these runs, even at 50% loss. A follower only starts a takeover after 1.5 seconds without hearing from the leader, and with many messages a second, losing half of them almost never leaves a gap that long.
 
 ## What I Learned
 
-The biggest lesson was that a timeout is a guess. A broker can't tell a crashed leader from a slow one, so the takeover has to stay safe when the guess is wrong. Epochs, voting once per epoch and stepping down without a majority all exist for the case where the old leader is still alive.
+Before this project I thought detecting a crash was easy. If a server stops answering, it's dead. But a broker can't actually tell a crashed leader apart from a slow one, so a timeout is really just a guess. Once I started asking "what if the old leader is still alive?", a lot of the design made sense to me, like why epochs exist and why a leader has to step down when it can't reach a majority.
 
-Second, a correct argument can rest on an assumption I hadn't noticed. Majority commit only works if a broker remembers what it confirmed, and my restarted brokers didn't. Re-stamping inherited lines with the new epoch also looked harmless until two takeovers in a row left copies of a committed line different. I understood Raft's rule that a leader only commits entries from its own epoch much better after running into this myself.
+I also learned that something can be correct on paper and still break because of an assumption I didn't notice I was making. Majority commit felt completely safe until I realized it only works if brokers remember what they stored, and mine restart empty. The same thing happened with epochs. Re-stamping old lines with the new epoch seemed harmless, and it took two takeovers in a row to show me it wasn't. I'd read Raft's rule about only committing entries from your own epoch before, but I only really understood why it's there after running into the problem myself.
 
-Third, checking promises found more than checking steps. Checking that every acknowledged line is stored and archived exactly once says nothing about how the cluster gets there, so it catches problems I didn't think to test for.
-
-Last, some bugs only show up over time. After the demo ran for two days, the brokers became so slow that they kept missing heartbeats. A line I had added for the dashboard scanned the whole log, over 200,000 entries, on every state request. The tests never caught it because their logs are short.
+The last one was kind of funny. I left the demo running for two days, came back, and the brokers were so slow that they kept missing heartbeats and electing new leaders. It turned out a line I'd added for the dashboard was scanning the whole log, more than 200,000 entries, every time it asked for the cluster's state. None of my tests caught it because their logs are tiny. Now I think about what happens when the data gets big, not just whether the code works.
 
 ## Limitations
 
@@ -315,7 +320,7 @@ The code is on [GitHub](https://github.com/arinaalibayeva/distributed-log-pipeli
 ```bash
 git clone https://github.com/arinaalibayeva/distributed-log-pipeline.git
 cd distributed-log-pipeline
-./scripts/start_cluster.sh   # Ctrl-C stops everything
+./scripts/start_cluster.sh
 ```
 
 The first run creates a virtual environment and installs what it needs. Then the dashboard opens at http://127.0.0.1:8000. Here are a few things to try.
