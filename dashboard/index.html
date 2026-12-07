@@ -389,7 +389,8 @@ function updateLoad(header, state, data) {
   if (load.queued) parts.push(`${load.queued} queued`);
   header.loadText.textContent = parts.join(" · ");
   const busy = load.busy || 0;
-  header.load.className = "load" + (busy >= 0.9 ? " full" : busy >= 0.7 ? " busy" : "");
+  // Normal load is about 62% (5 lines/s of 8), so only 80% and up gets a color.
+  header.load.className = "load" + (busy >= 0.9 ? " full" : busy >= 0.8 ? " busy" : "");
   header.loadFill.style.width = `${Math.round(busy * 100)}%`;
   header.load.querySelector(".bar").hidden = !load.capacity;
 }
@@ -726,6 +727,7 @@ function drawChart(name, storm, ids) {
     label.textContent = `${t}s`;
     parts.push(label);
   }
+  const ends = [];  // where each line ends, for its "b1" label
   for (const id of ids) {
     let d = "";
     let pen = false;
@@ -738,11 +740,17 @@ function drawChart(name, storm, ids) {
       lastPoint = [x(s.t), y(v)];
     }
     if (d) parts.push(svg("path", { class: "series", d, stroke: BROKER_COLORS[id] }));
-    if (lastPoint) {
-      const label = svg("text", { class: "end-label", x: lastPoint[0] + 4, y: lastPoint[1] + 3 });
-      label.textContent = `b${id}`;
-      parts.push(label);
-    }
+    if (lastPoint) ends.push({ id, point: lastPoint });
+  }
+  // Label a line's end only where no other line ends nearby: labels on top of
+  // each other can't be read, and the legend already names each color.
+  for (const { id, point } of ends) {
+    const crowded = ends.some(other => other.id !== id
+      && Math.abs(other.point[0] - point[0]) < 24 && Math.abs(other.point[1] - point[1]) < 10);
+    if (crowded) continue;
+    const label = svg("text", { class: "end-label", x: point[0] + 4, y: point[1] + 3 });
+    label.textContent = `b${id}`;
+    parts.push(label);
   }
   chart.cross = svg("line", { class: "cross", y1: M.top, y2: height - M.bottom, visibility: "hidden" });
   parts.push(chart.cross);

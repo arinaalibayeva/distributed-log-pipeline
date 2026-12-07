@@ -145,7 +145,9 @@ def lost_lines(states, producers, partitions):
 
     Returns {partition: (acknowledged, committed)}; empty when nothing was lost.
     A producer counts a line as acknowledged only after it is committed, so
-    a leader can be ahead of its producer's count, never behind.
+    a leader can be ahead of its producer's count, never behind. New leaders'
+    markers are committed entries too, but no producer sent them, so they are
+    left out of the count: otherwise a marker could hide a lost line.
     """
     lost = {}
     for name in partitions:
@@ -153,7 +155,9 @@ def lost_lines(states, producers, partitions):
         leader = leader_of(states, name)
         if not status or status.get("stale") or leader is None:
             continue
-        committed = states[leader[0]]["partitions"][name]["commit_index"] + 1
+        partition = states[leader[0]]["partitions"][name]
+        markers = [m for m in partition.get("markers", []) if m <= partition["commit_index"]]
+        committed = partition["commit_index"] + 1 - len(markers)
         if committed < status["acked"]:
             lost[name] = (status["acked"], committed)
     return lost

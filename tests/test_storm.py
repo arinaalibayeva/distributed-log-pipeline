@@ -56,6 +56,13 @@ def test_lost_lines_compares_each_leaders_commits_with_its_producers_acks():
     assert lost_lines(healthy(), {"login": {"acked": 7}}, PARTITIONS) == {}  # ahead is fine: acks in flight
 
 
+def test_lost_lines_leaves_out_committed_markers():
+    states = healthy()
+    states[1]["partitions"]["login"]["markers"] = [3, 9, 12]  # 12 is past the commit index
+    assert lost_lines(states, {"login": {"acked": 9}}, PARTITIONS) == {"login": (9, 8)}
+    assert lost_lines(states, {"login": {"acked": 8}}, PARTITIONS) == {}
+
+
 class FakeCluster:
     """Records what a chaos test does, and answers like a cluster that recovers once healed."""
 
