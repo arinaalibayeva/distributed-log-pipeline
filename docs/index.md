@@ -6,7 +6,7 @@
 
 Almost every app keeps a log, which is a running record of what it's doing. Every time someone logs in, searches for something or uploads a file, the app writes down a line about it. These lines are how engineers find out what went wrong after a bug or an outage, how they notice that something is starting to break, and sometimes how they prove what happened. Big companies collect billions of these lines a day from hundreds of services and send them all to one place, so other programs can read them, raise alerts and store them for later.
 
-The simplest way to collect logs is to send them all to one server. That works until the server crashes. Then every line sent to it is lost, and the services have nowhere to send new ones. The obvious fix is to keep copies on several servers, but that brings its own problems. The copies can drift apart, so two servers disagree about what was logged. A service that doesn't hear back might send the same line again, so it gets stored twice. And when a server goes quiet, the others can't tell whether it has crashed or is just slow, so they have to decide what to do without knowing for sure.
+The simplest way to collect logs is to send them all to one server. That works until the server crashes. Then every line sent to it is lost, and the services have nowhere to send new ones. The obvious fix is to keep copies on several servers, which brings its own problems. The copies can drift apart, so two servers disagree about what was logged. A service that doesn't hear back might send the same line again, so it gets stored twice. And when a server goes quiet, the others can't tell whether it has crashed or is just slow, so they have to decide what to do without knowing for sure.
 
 Event streaming systems like Apache Kafka exist to solve exactly this, and many large companies run on them. I wanted to understand how they work, so I built a small version myself.
 
@@ -66,7 +66,7 @@ The diagram below shows how the producers, brokers and consumers fit together wh
 
 ![Three brokers, each holding a copy of the login, search and upload partitions, with one leader per broker](images/architecture.svg)
 
-*Figure 2. The three brokers. Each stores a copy of every partition and leads one of them.*
+*Figure 2. The producers, brokers and consumers. Each broker stores a copy of every partition and leads one of them.*
 
 This layout only holds while every broker is healthy, because leadership moves to another broker whenever a leader crashes or gets cut off from the others. For that reason the producers and consumers keep no fixed list of who leads each partition. Each one sends its request to the broker it last saw leading, and if that broker has lost the job in the meantime, it answers with the name of the new leader so the client can retry there straight away.
 
@@ -86,7 +86,7 @@ A line goes through two steps. First the leader stores it. Then, once a majority
 
 ### Copying a line to the followers
 
-The leader sends new lines to both followers every replication round. Each message also carries the ID and epoch of the entry just before the new ones, and the follower checks that its own log has that entry (`Partition.replicate` in `broker/partition.py`):
+The leader sends new lines to both followers every replication round. Each message also carries the ID and epoch of the entry just before the new ones, and the follower checks that its own log has that entry (`Partition.replicate` in `broker/partition.py`).
 
 ```python
 if start > len(self.entries):
@@ -99,7 +99,7 @@ If either check fails, the follower stores nothing and the leader resends from a
 
 ### When a line counts as committed
 
-After every reply, the leader works out the highest offset a majority of brokers have stored (`commit_index_from_lengths`):
+After every reply, the leader works out the highest offset a majority of brokers have stored (`commit_index_from_lengths`).
 
 ```python
 def commit_index_from_lengths(lengths):
@@ -113,7 +113,7 @@ Waiting for one follower is enough because any two majorities of three brokers s
 
 ### Retries without duplicates
 
-A producer that gets no reply can't tell whether its line or only the reply was lost, so it keeps resending until it gets an acknowledgement. Every retry reuses the line's random `msg_id`, and the leader checks it in `Partition.append`:
+A producer that gets no reply can't tell whether its line or only the reply was lost, so it keeps resending until it gets an acknowledgement. Every retry reuses the line's random `msg_id`, and the leader checks it in `Partition.append`.
 
 ```python
 msg_id = line["msg_id"]
@@ -130,7 +130,7 @@ A retry of a line that is already stored gets its existing offset back and adds 
 
 My brokers keep their logs in memory, so a crashed broker comes back empty. That breaks the majority argument, which assumes a broker remembers every line it confirmed. Say a line is committed on brokers 1 and 2. Broker 2 restarts empty, and then broker 1 crashes. Brokers 2 and 3 now make a majority, and neither has the line.
 
-The fix is one check in `BrokerNode.grant` in `broker/node.py`, where a broker decides whether to vote:
+The fix is one check in `BrokerNode.grant` in `broker/node.py`, where a broker decides whether to vote.
 
 ```python
 elif not self.caught_up[name]:
@@ -145,7 +145,7 @@ When a leader crashes, the other two brokers have to notice, agree on one replac
 
 ### Noticing that the leader is gone
 
-When the leader has nothing new to copy, its replication messages are empty and work as heartbeats. A follower that stops hearing them takes over after a timeout (`should_take_over` in `broker/node.py`):
+When the leader has nothing new to copy, its replication messages are empty and work as heartbeats. A follower that stops hearing them takes over after a timeout (`should_take_over` in `broker/node.py`).
 
 ```python
 heard = self.last_heard[name]
@@ -157,7 +157,7 @@ The timeout is 1.5 seconds, plus 0.5 seconds for each place down the partition's
 
 ### Epochs and votes
 
-A broker that wants to take over asks for a new epoch, one higher than any it has seen, and needs a majority to agree. It first does a dry run that changes nothing, so a cut-off broker gets no answers and doesn't push everyone's epoch up (Raft calls this PreVote). Each broker decides how to answer in `BrokerNode.grant`:
+A broker that wants to take over asks for a new epoch, one higher than any it has seen, and needs a majority to agree. It first does a dry run that changes nothing, so a cut-off broker gets no answers and doesn't push everyone's epoch up. Each broker decides how to answer in `BrokerNode.grant`.
 
 ```python
 if self.is_leader(name) and not handing_over:
@@ -174,44 +174,44 @@ else:
     reason = None
 ```
 
-The `epoch_taken` check matters most: a broker votes at most once per epoch, so there is at most one leader per epoch. Every message between brokers carries its sender's epoch, and anything from an older epoch is rejected, so an old leader that comes back steps down as soon as it gets a reply. A leader that can't reach a majority for 1.5 seconds steps down on its own.
+The `epoch_taken` check matters most. A broker votes at most once per epoch, so there is at most one leader per epoch. Every message between brokers carries its sender's epoch, and anything from an older epoch is rejected, so an old leader that comes back steps down as soon as it gets a reply. A leader that can't reach a majority for 1.5 seconds steps down on its own.
 
 ### Taking over the log
 
-The brokers that vote yes send back the end of their logs, and the new leader keeps the most up-to-date one, comparing the epoch of the last entry first and the length second (`BrokerNode.become_leader`):
+The brokers that vote yes send back the end of their logs, and the new leader keeps the most up-to-date one, comparing the epoch of the last entry first and the length second (`BrokerNode.become_leader`).
 
 ```python
 best = max(replies, key=lambda r: (r["last_epoch"], r["length"]), default=None)
 ```
 
-That log has every committed line, but it can also have lines nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced later. For example, broker 1 writes line X in epoch 1 and crashes before copying it. Broker 2 leads epoch 2, writes line Y only to itself, and crashes. Broker 1 comes back, leads epoch 3 and copies X to broker 3, so X is now on a majority. If broker 1 crashes again before anything newer is written, broker 2 can win epoch 4 with broker 3's vote. Broker 2's log ends in epoch 2 and broker 3's in epoch 1, so broker 2 keeps its own log, and Y replaces X. This is Figure 8 in the Raft paper. So the new leader adds one marker entry in its own epoch:
+That log has every committed line. It can also have lines nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced later. For example, broker 1 writes line X in epoch 1 and is cut off before copying it. Broker 2 leads epoch 2, writes line Y only to itself, and is cut off too. Broker 1 reconnects, leads epoch 3 and copies X to broker 3, so X is now on a majority. If broker 1 is cut off again before anything newer is written, broker 2 can reconnect and win epoch 4 with broker 3's vote. Broker 2's log ends in epoch 2 and broker 3's in epoch 1, so broker 2 keeps its own log, and Y replaces X. This is Figure 8 in the Raft paper. So the new leader adds one marker entry in its own epoch.
 
 ```python
 if partition.commit_index < len(partition) - 1:
     partition.append(marker_line(name, epoch, self.id), epoch)
 ```
 
-Once the marker is committed, so is every line before it, like Raft's no-op entry. In the example, a marker from epoch 3 on brokers 1 and 3 makes their logs newer than broker 2's, so X can no longer be replaced. My first version re-stamped the inherited lines with the new epoch instead, which left copies of the same committed line with different epochs on different brokers. With the marker, every line keeps the epoch it was written in. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
+Once the marker is committed, so is every line before it, like Raft's no-op entry. In the example, a marker from epoch 3 on brokers 1 and 3 makes their logs newer than broker 2's, so X can no longer be replaced. My first version re-stamped the inherited lines with the new epoch, which left copies of the same committed line with different epochs on different brokers. With the marker, every line keeps the epoch it was written in. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
 
 ### Handing the partition back
 
-After a takeover, one broker leads two partitions and can't keep up. So once the first-choice broker is back and has been caught up for 5 seconds, the stand-in leader stops accepting new lines, waits until the first choice has every line, and tells it to take over at once, through the same vote. Raft calls this leadership transfer, and Kafka has the same idea as preferred leader election. In my measurements the handback came about 5.7 seconds after the crashed broker restarted.
+After a takeover, one broker leads two partitions and can't keep up. So once the first-choice broker is back and has been caught up for 5 seconds, the stand-in leader stops accepting new lines, waits until the first choice has every line, and tells it to take over at once, through the same vote. Kafka has the same idea, called preferred leader election. In my measurements the handback came about 5.7 seconds after the crashed broker restarted.
 
 All of this keeps the cluster consistent, and the next section looks at what that costs.
 
 ## Choosing Consistency Under the CAP Theorem
 
-The CAP theorem says that when the network splits, a system has to choose between consistency and availability. My cluster chooses consistency. A broker that can't reach a majority stops accepting writes, and producers hold on to their lines and retry until a majority is back, so nothing is ever written on both sides of a split. The cost shows up in the measurements. After a leader crashes, nobody leads for about 2 seconds and about 25 login lines pile up, and with half of all messages between brokers lost, the slowest 1% of acknowledgements take about 0.7 seconds. Through all of it, every acknowledged line stays stored.
+The CAP theorem says that when the network splits, a system has to choose between consistency and availability. My cluster chooses consistency. A broker that can't reach a majority stops accepting writes, and producers hold on to their lines and retry until a majority is back, so nothing is ever written on both sides of a split. The cost shows up in the measurements. After a leader crashes, nobody leads for about 2 seconds, up to 25 login lines pile up before the partition is handed back, and with half of all messages between brokers lost, the slowest 1% of acknowledgements take about 0.7 seconds. Through all of it, every acknowledged line stays stored.
 
 The cluster is close to linearizable, meaning it behaves like a single machine. Writes are only acknowledged once committed, and reads go to the leader. The one gap is that a leader doesn't check it is still the leader before answering a read, so a leader that was just cut off can serve out-of-date reads for up to 1.5 seconds before stepping down. A read lease or a quick majority check before each read would close it.
 
 ## Breaking It on Purpose with Chaos Testing
 
-Unit tests check one rule at a time, but in a real cluster failures overlap. A leader gets cut off while a restarted broker is still catching up, or a message delayed by half a minute arrives from a leader that has since been replaced. Chaos testing causes many failures at once on purpose and then checks that the system still keeps its promises.
+Unit tests check one rule at a time. In a real cluster, failures overlap. A leader gets cut off while a restarted broker is still catching up, or a message delayed by half a minute arrives from a leader that has since been replaced. Chaos testing causes many failures at once on purpose and then checks that the system still keeps its promises.
 
 ### Injecting failures
 
-Every message between brokers goes through the transport in `broker/chaos.py`, where `Chaos.fate` decides what happens to it:
+Every message between brokers goes through the transport in `broker/chaos.py`, where `Chaos.fate` decides what happens to it.
 
 ```python
 if target in self.blocked:
@@ -274,7 +274,7 @@ A new leader took over after 1.97 seconds at the median, and all 20 crashes fell
 
 *Figure 5. Lines waiting at the login and search producers during the crash with the median takeover.*
 
-No line was lost, but the crash still costs time. While login has no leader, about 10 of its lines pile up. After the takeover, broker 2 leads both login and search, which means 10 lines a second for a broker that can only store 8. So the backlog keeps growing, and search starts falling behind too, even though nothing happened to search. At the peak, 25 login lines and 14 search lines were waiting. Things only improve once broker 1 restarts and gets login back, 5.7 seconds after its restart, and both backlogs were cleared about 17 seconds after the restart.
+Every line survived the crash, and the cost shows up as waiting time. While login has no leader, about 10 of its lines pile up. After the takeover, broker 2 leads both login and search, which means 10 lines a second for a broker that can only store 8. So the backlog keeps growing, and search starts falling behind too, even though nothing happened to search. At the peak, 25 login lines and 14 search lines were waiting. Things only improve once broker 1 restarts and gets login back, 5.7 seconds after its restart, and both backlogs were cleared about 17 seconds after the restart.
 
 ### Throughput when messages are lost
 
@@ -300,16 +300,16 @@ Leadership never changed in any of these runs, even at 50% loss. A follower only
 
 ## What I Learned
 
-Before this project I thought detecting a crash was easy. If a server stops answering, it's dead. But a broker can't actually tell a crashed leader apart from a slow one, so a timeout is really just a guess. Once I started asking "what if the old leader is still alive?", a lot of the design made sense to me, like why epochs exist and why a leader has to step down when it can't reach a majority.
+Before this project I thought detecting a crash was easy. If a server stops answering, it's dead. It turns out a broker can't tell a crashed leader apart from a slow one, so a timeout is really just a guess. Once I started asking "what if the old leader is still alive?", a lot of the design made sense to me, like why epochs exist and why a leader has to step down when it can't reach a majority.
 
-I also learned that something can be correct on paper and still break because of an assumption I didn't notice I was making. Majority commit felt completely safe until I realized it only works if brokers remember what they stored, and mine restart empty. The same thing happened with epochs. Re-stamping old lines with the new epoch seemed harmless, and it took two takeovers in a row to show me it wasn't. I'd read Raft's rule about only committing entries from your own epoch before, but I only really understood why it's there after running into the problem myself.
+I also learned that something can be correct on paper and still break because of an assumption I didn't notice I was making. Majority commit felt completely safe until I realized it only works if brokers remember what they stored, and mine restart empty. The same thing happened with epochs. Re-stamping old lines with the new epoch seemed harmless, and it took two takeovers in a row to show me it wasn't. I only really understood why Raft has its rule about only committing entries from your own epoch after running into the problem myself.
 
-The last one was kind of funny. I left the demo running for two days, came back, and the brokers were so slow that they kept missing heartbeats and electing new leaders. It turned out a line I'd added for the dashboard was scanning the whole log, more than 200,000 entries, every time it asked for the cluster's state. None of my tests caught it because their logs are tiny. Now I think about what happens when the data gets big, not just whether the code works.
+The last one was kind of funny. I left the demo running for two days, came back, and the brokers were so slow that they kept missing heartbeats and electing new leaders. It turned out a line I'd added for the dashboard was scanning the whole log, more than 200,000 entries, every time it asked for the cluster's state. None of my tests caught it because their logs are tiny. Now I always think about what happens to my code once the data gets big.
 
 ## Limitations
 
 - **Logs live in memory.** A crashed broker comes back empty and copies what it missed. If two brokers crash before either has caught up, a partition waits for an operator, and if all three stop, every line is gone except the archive files.
-- **Everything runs on one machine.** The brokers are separate processes talking over HTTP on localhost, and network failures are simulated inside the brokers rather than on a real network.
+- **Everything runs on one machine.** The brokers are separate processes talking over HTTP on localhost, and network failures are simulated inside the brokers.
 - **The cluster is fixed at three brokers.** Brokers can't be added or removed while it runs.
 - **Reads aren't fully linearizable.** A leader that was just cut off can serve out-of-date reads for up to 1.5 seconds, as explained in the CAP section.
 
@@ -327,7 +327,7 @@ The first run creates a virtual environment and installs what it needs. Then the
 
 - Kill a leader. Another broker takes over in about 2 seconds and the epoch goes up. Restart the killed broker, and about 5 seconds after it has caught up, it gets its partition back.
 - Cut off a leader. It steps down, and the other two carry on without it. Heal the network and it comes back as a follower.
-- Kill one broker and cut off another. No partition has a majority, so the producers hold on to their lines instead of losing them. Restart and heal, and the lines go through.
+- Kill one broker and cut off another. No partition has a majority, so the producers hold on to their lines and keep them safe. Restart and heal, and the lines go through.
 - Run one of the chaos tests and watch it break the cluster and check that it recovers.
 
 To run the automated tests, activate the virtual environment with `source .venv/bin/activate` and run `pytest`. It takes about a minute and a half.
@@ -335,9 +335,7 @@ To run the automated tests, activate the virtual environment with `source .venv/
 ## References
 
 - Diego Ongaro and John Ousterhout. [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf). USENIX ATC, 2014. Log matching, committing entries from earlier terms (Figure 8) and the no-op entry.
-- Diego Ongaro. [Consensus: Bridging Theory and Practice](https://github.com/ongardie/dissertation). PhD thesis, Stanford University, 2014. PreVote and leadership transfer.
 - [Apache Kafka documentation: Replication](https://kafka.apache.org/documentation/#replication). Leaders, followers, unclean leader election and preferred leaders.
 - [KIP-98: Exactly Once Delivery and Transactional Messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging). Kafka's idempotent producer.
-- Eric Brewer. [CAP Twelve Years Later: How the "Rules" Have Changed](https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/). IEEE Computer, 2012.
 
 ---
