@@ -162,3 +162,12 @@ td code {
   padding: 1px 5px;
   font-size: 13px;
 }
+
+/* Figure captions: the italic line right after an image */
+p:has(> img) + p > em:only-child,
+p:has(> a > img) + p > em:only-child {
+  display: block;
+  margin-top: -8px;
+  font-size: 13px;
+  color: #666;
+}

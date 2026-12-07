@@ -48,6 +48,10 @@ Every part of the system runs as its own process on one machine, and they talk t
 - An archive consumer, which writes every committed line to a file on disk, in order.
 - A dashboard, which shows the state of every broker live and has buttons for crashing brokers, cutting them off and running chaos tests.
 
+[![The dashboard: each broker's copy of each partition, with the leaders framed in blue, and the producers on the right](images/dashboard.png)](images/dashboard.png)
+
+*Figure 1. The live dashboard. Each cell is one broker's copy of a partition, leaders are framed in blue, and the producers are on the right.*
+
 A single log line goes through these steps.
 
 1. The login producer creates the line and sends it to the login leader.
@@ -62,6 +66,8 @@ A single log line goes through these steps.
 The diagram below shows how the producers, brokers and consumers fit together when all three brokers are running normally.
 
 ![Three brokers, each holding a copy of the login, search and upload partitions, with one leader per broker](images/architecture.svg)
+
+*Figure 2. The three brokers. Each stores a copy of every partition and leads one of them.*
 
 This layout only holds while every broker is healthy, because leadership moves to another broker whenever a leader crashes or gets cut off from the others. For that reason the producers and consumers keep no fixed list of who leads each partition. Each one sends its request to the broker it last saw leading, and if that broker has lost the job in the meantime, it answers with the name of the new leader so the client can retry there straight away.
 
@@ -79,11 +85,11 @@ Two of these trade-offs come back later in the post. The 8-lines-a-second limit 
 
 ## Replication and Commit
 
-Every line has two moments that matter. The first is when the leader stores it, and the second is when the line is committed, which is the point where the cluster promises to keep it. This section covers what happens between the two, and how that promise holds when a broker crashes.
+A line goes through two steps. First the leader stores it. Then, once a majority of brokers have a copy, it is committed, and the cluster promises to keep it.
 
 ### Copying a line to the followers
 
-When a producer sends a line, the leader adds it to the end of its log and passes it on to both followers in its next replication round. Along with the new entries, each message carries the ID and epoch of the entry just before them, and a follower only accepts the message if its own log has that same entry at that offset. This is the check in `Partition.replicate` in `broker/partition.py`, which runs on the follower before it stores anything.
+The leader sends new lines to both followers every replication round. Each message also carries the ID and epoch of the entry just before the new ones, and the follower checks that its own log has that entry (`Partition.replicate` in `broker/partition.py`):
 
 ```python
 if start > len(self.entries):
@@ -92,11 +98,11 @@ if start > 0 and not self._matches(start - 1, prev_msg_id, prev_epoch):
     raise GapError(f"entry at offset {start - 1} isn't the leader's")
 ```
 
-The first check catches a follower that is missing entries, and the second catches one whose log has drifted from the leader's. In both cases the follower stores nothing and the leader resends from an earlier offset. Where the two logs disagree, the leader's wins, and the follower deletes its own uncommitted lines from that point on. So two copies that agree at one offset also agree on everything before it, which Raft calls log matching. It also means a line can still be thrown away until it is committed, and that is why the commit point matters.
+If either check fails, the follower stores nothing and the leader resends from an earlier offset. Where the two logs disagree, the leader's wins and the follower deletes its uncommitted lines from that point. So two copies that agree at one offset agree on everything before it, which Raft calls log matching. Until a line is committed, it can still be thrown away.
 
 ### When a line counts as committed
 
-The leader tracks how far each follower's log matches its own, and after every reply it works out the highest offset a majority of brokers have stored. This is `commit_index_from_lengths` in `broker/partition.py`, with its docstring and input check left out.
+After every reply, the leader works out the highest offset a majority of brokers have stored (`commit_index_from_lengths`):
 
 ```python
 def commit_index_from_lengths(lengths):
@@ -104,50 +110,45 @@ def commit_index_from_lengths(lengths):
     return sorted(lengths, reverse=True)[majority - 1] - 1
 ```
 
-With three brokers the majority is two, so the function sorts the log lengths and takes the second largest. If the leader has 44 lines and the followers have 43 and 41, the second largest is 43, so every offset up to 42 is on at least two brokers and is committed. The producer's request stays open until its line reaches this point, and consumers only read up to it as well. The leader also checks the epoch of the line before committing it, which comes up again in the next section.
+With three brokers, this is the second largest log length. If the logs have 44, 43 and 41 lines, offsets up to 42 are committed. The producer gets its acknowledgement only once its line is committed, and consumers only read up to that point.
 
-### Why two out of three is enough
-
-It might seem risky to acknowledge a line while one broker still lacks it. It's safe because any two majorities of three brokers share at least one broker. A new leader needs votes from a majority and takes the most complete log among its voters, so at least one voter has every committed line and the new leader starts with all of them. That overlap lets the leader commit as soon as one follower confirms, without waiting for the slowest.
+Waiting for one follower is enough because any two majorities of three brokers share at least one broker. A new leader needs votes from a majority and takes the most complete log among them, so it always starts with every committed line.
 
 ### Retries without duplicates
 
-A producer that hears nothing back can't tell whether its line was lost or only the reply was, so it keeps resending the line until it gets an acknowledgement. Each line gets a random `msg_id` when the producer creates it, every retry reuses that ID, and the leader checks it before storing anything, in `Partition.append`.
+A producer that gets no reply can't tell whether its line or only the reply was lost, so it keeps resending until it gets an acknowledgement. Every retry reuses the line's random `msg_id`, and the leader checks it in `Partition.append`:
 
 ```python
 msg_id = line["msg_id"]
 if msg_id in self.msg_ids:
     return self.msg_ids[msg_id]
 offset = len(self.entries)
-self.entries.append({"offset": offset, "epoch": epoch, "line": line})
-self.msg_ids[msg_id] = offset
+self._add({"offset": offset, "epoch": epoch, "line": line})
 return offset
 ```
 
-A retry of a line that is already stored gets its existing offset back and adds nothing. Retrying means no line is lost, and the ID check means none is stored twice, so every line ends up in the log exactly once. Kafka's idempotent producer works on the same idea, using sequence numbers.
+A retry of a line that is already stored gets its existing offset back and adds nothing, so every line ends up in the log exactly once. Kafka's idempotent producer does the same with sequence numbers.
 
 ### The bug with restarted brokers
 
-The most interesting problem in this part of the project came from brokers that crash and come back. My brokers keep their logs in memory, so a restarted broker starts empty and copies what it missed from the leader. The majority argument assumes a broker remembers every line it has confirmed, and a broker that restarts empty breaks that. Picture a line committed on brokers 1 and 2. Broker 2 crashes and comes back empty, and then broker 1 crashes too. Brokers 2 and 3 now make a majority between them, neither of them has the line, and a line the producer was told is safe is gone.
+My brokers keep their logs in memory, so a crashed broker comes back empty. That breaks the majority argument, which assumes a broker remembers every line it confirmed. Say a line is committed on brokers 1 and 2. Broker 2 restarts empty, and then broker 1 crashes. Brokers 2 and 3 now make a majority, and neither has the line.
 
-The fix is one check in `BrokerNode.grant` in `broker/node.py`, the code that decides whether a broker votes for a candidate.
+The fix is one check in `BrokerNode.grant` in `broker/node.py`, where a broker decides whether to vote:
 
 ```python
 elif not self.caught_up[name]:
     reason = "catching_up"
 ```
 
-A broker that restarts after a crash starts with `caught_up` set to `False`, and it only flips to `True` once a message from the leader brings its log up to the end of the leader's. Until then it refuses to vote and it won't try to become leader either, so it can only count towards a majority once it has the lines it lost. If two brokers crash before either has caught up, the partition waits for an operator, which is the same choice Kafka makes when unclean leader election is turned off.
-
-Everything in this section assumes the leader stays alive while a line is being committed. The next section is about what happens when it doesn't.
+A restarted broker has `caught_up` set to `False` until it has copied the leader's whole log, and until then it neither votes nor tries to become leader. If two brokers crash before either has caught up, the partition waits for an operator, like Kafka with unclean leader election turned off.
 
 ## Leader Election and Takeover
 
-Everything so far needs a leader, and leaders crash. When that happens the other two brokers have to notice, agree on exactly one replacement, and make sure it starts with every committed line. They have to do all of this without ever being sure the old leader is really dead.
+When a leader crashes, the other two brokers have to notice, agree on one replacement, and make sure it has every committed line, all without knowing for sure that the old leader is dead.
 
 ### Noticing that the leader is gone
 
-A leader sends each follower a replication message every round, and when there is nothing new to copy the message is empty and works as a heartbeat. A follower that stops hearing them starts a timer. This is `should_take_over` in `broker/node.py`.
+When the leader has nothing new to copy, its replication messages are empty and work as heartbeats. A follower that stops hearing them takes over after a timeout (`should_take_over` in `broker/node.py`):
 
 ```python
 heard = self.last_heard[name]
@@ -155,11 +156,11 @@ waited = _now(now) - (self.started if heard is None else heard)
 return not self.is_leader(name) and self.caught_up[name] and waited >= self.leader_timeout + self.rank(name) * self.stagger
 ```
 
-The timeout is 1.5 seconds, plus a 0.5-second stagger for each place the broker sits down the partition's preference order. For login, broker 2 is next in line after broker 1, so it waits 2 seconds and broker 3 waits 2.5. That is why the median takeover in my measurements was 1.97 seconds. Raft gives every broker a random timeout so that two of them rarely start at once, and the fixed order does the same job while also deciding who goes first. A timeout is only ever a guess, though, because a leader that is slow or briefly cut off looks exactly like one that crashed. The rest of the takeover has to stay safe when the guess is wrong.
+The timeout is 1.5 seconds, plus 0.5 seconds for each place down the partition's preference order. For login, broker 2 waits 2 seconds and broker 3 waits 2.5, which is why the median takeover in my measurements was 1.97 seconds. Raft uses random timeouts so that two brokers rarely start at once, and the fixed order does the same while also deciding who goes first. Still, a slow leader looks exactly like a dead one, so the rest of the takeover has to be safe when the timeout is wrong.
 
 ### Epochs and votes
 
-A broker that wants to take over asks for a new epoch, one higher than any it has seen, and needs a majority to agree. It asks twice. The first round is a dry run that changes nothing, so a broker that is cut off from the others gets no answers and stops there without pushing up everyone's epoch (Raft calls this PreVote). The second round is for real. Each broker decides how to answer in `BrokerNode.grant`.
+A broker that wants to take over asks for a new epoch, one higher than any it has seen, and needs a majority to agree. It first does a dry run that changes nothing, so a cut-off broker gets no answers and doesn't push everyone's epoch up (Raft calls this PreVote). Each broker decides how to answer in `BrokerNode.grant`:
 
 ```python
 if self.is_leader(name) and not handing_over:
@@ -176,63 +177,150 @@ else:
     reason = None
 ```
 
-A broker refuses if it is the leader, if it has heard from the leader recently, if it only just started, if it is still catching up after a crash, or if it has already moved to that epoch. The `catching_up` check is the fix for the restarted-broker bug from the previous section, and the `epoch_taken` check matters most. A broker votes at most once per epoch, so two candidates can never both collect a majority for the same epoch, and there is at most one leader per epoch.
-
-Epochs also deal with the old leader if it turns out to be alive. Every message between brokers carries its sender's epoch, and a broker rejects anything from an older one. An old leader that comes back hears about the newer epoch in the first reply it gets and steps down. A leader that can't reach a majority for 1.5 seconds steps down on its own, so a cut-off leader stops accepting writes soon after it is cut off.
+The `epoch_taken` check matters most: a broker votes at most once per epoch, so there is at most one leader per epoch. Every message between brokers carries its sender's epoch, and anything from an older epoch is rejected, so an old leader that comes back steps down as soon as it gets a reply. A leader that can't reach a majority for 1.5 seconds steps down on its own.
 
 ### Taking over the log
 
-The brokers that vote yes send back the end of their logs, and the new leader keeps the most up-to-date one, comparing the epoch of the last entry first and the length second. This is in `BrokerNode.become_leader`.
+The brokers that vote yes send back the end of their logs, and the new leader keeps the most up-to-date one, comparing the epoch of the last entry first and the length second (`BrokerNode.become_leader`):
 
 ```python
 best = max(replies, key=lambda r: (r["last_epoch"], r["length"]), default=None)
 ```
 
-Thanks to the majority overlap from the previous section, that log has every committed line. The tricky part is the lines that came along which nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced by a later leader. So the new leader adds one marker entry in its own epoch on top of the inherited lines.
+That log has every committed line, but it can also have lines nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced later. So the new leader adds one marker entry in its own epoch:
 
 ```python
 if partition.commit_index < len(partition) - 1:
     partition.append(marker_line(name, epoch, self.id), epoch)
 ```
 
-Once the marker is on a majority, it is committed, and so is every line before it. Raft does the same with a no-op entry. My first version did something else. It re-stamped the inherited lines with the new leader's epoch, so two copies of the same committed line could end up with different epochs on different brokers. With the marker, every line keeps the epoch it was written in, and every copy of a committed line is identical. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
+Once the marker is committed, so is every line before it, like Raft's no-op entry. My first version re-stamped the inherited lines with the new epoch instead, which left copies of the same committed line with different epochs on different brokers. With the marker, every line keeps the epoch it was written in. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
 
 ### Handing the partition back
 
-After a takeover, one broker leads two partitions and can't keep up, as the Architecture section explained. So once a partition's first-choice broker is back and has been caught up for 5 seconds, the stand-in leader hands the partition back. It stops accepting new lines, waits until the first-choice broker has every line, and then tells it to take over at once. That takeover goes through the same vote, with the old leader voting yes and stepping down. Raft calls this leadership transfer, and Kafka has the same idea as preferred leader election. In my measurements the handback came about 5.7 seconds after the crashed broker restarted.
+After a takeover, one broker leads two partitions and can't keep up. So once the first-choice broker is back and has been caught up for 5 seconds, the stand-in leader stops accepting new lines, waits until the first choice has every line, and tells it to take over at once, through the same vote. Raft calls this leadership transfer, and Kafka has the same idea as preferred leader election. In my measurements the handback came about 5.7 seconds after the crashed broker restarted.
 
 All of this keeps the cluster consistent, and the next section looks at what that costs.
 
 ## Choosing Consistency Under the CAP Theorem
 
-The CAP theorem says that when the network splits, a system has to choose between consistency and availability. My cluster chooses consistency. A broker that can't reach a majority stops accepting writes, and producers hold on to their lines and retry until a majority is back, so nothing is ever written on both sides of a split. The cost shows up in the measurements. After a leader crashes, nobody leads for about 2 seconds and about 25 login lines pile up, and with half of all messages between brokers lost, the slowest 1% of acknowledgements take close to half a second. Through all of it, every acknowledged line stays stored.
+The CAP theorem says that when the network splits, a system has to choose between consistency and availability. My cluster chooses consistency. A broker that can't reach a majority stops accepting writes, and producers hold on to their lines and retry until a majority is back, so nothing is ever written on both sides of a split. The cost shows up in the measurements. After a leader crashes, nobody leads for about 2 seconds and about 25 login lines pile up, and with half of all messages between brokers lost, the slowest 1% of acknowledgements take about 0.7 seconds. Through all of it, every acknowledged line stays stored.
 
 The cluster is close to linearizable, meaning it behaves like a single machine. Writes are only acknowledged once committed, and reads go to the leader. The one gap is that a leader doesn't check it is still the leader before answering a read, so a leader that was just cut off can serve out-of-date reads for up to 1.5 seconds before stepping down. A read lease or a quick majority check before each read would close it.
 
 ## Breaking It on Purpose with Chaos Testing
 
-Coming soon.
+Unit tests check one rule at a time, but in a real cluster failures overlap. A leader gets cut off while a restarted broker is still catching up, or a message delayed by half a minute arrives from a leader that has since been replaced. Chaos testing causes many failures at once on purpose and then checks that the system still keeps its promises.
+
+### Injecting failures
+
+Every message between brokers goes through the transport in `broker/chaos.py`, where `Chaos.fate` decides what happens to it:
+
+```python
+if target in self.blocked:
+    return "drop_request"
+if target in self.no_reply:
+    return "drop_reply"
+if self.drop_rate and self.rng.random() < self.drop_rate:
+    return self.rng.choice(["drop_request", "drop_reply"])
+return "send"
+```
+
+A message can be lost on the way there, or arrive and have its reply lost, and the sender can't tell which. Messages can also be delayed by up to a minute, so they arrive long after the sender gave up. Blocking all of a broker's links cuts it off, blocking only one direction makes it deaf or mute, and blocking one link leaves two brokers unable to reach each other while both reach the third. Producers can always reach the brokers, so a cut-off leader still gets lines and must not acknowledge them.
+
+### Two scenarios
+
+Each chaos test runs about a minute of failures, while brokers lose 15 to 20% of their messages to each other and delay 30%.
+
+- **Crash and rejoin** cuts off the login leader and reconnects it, kills the search leader and restarts it empty, then cuts off another leader while the restarted broker is still catching up.
+- **Shifting partitions** has no crashes. A leader goes deaf, another is cut off while its producer can still reach it, then it can reach only one of the other two, and at the end random brokers are cut off, made deaf or made mute for a few seconds at a time.
+
+Only one broker is ever fully down or cut off at once. A second failure would stop writes, which is the cost of choosing consistency, not something a test needs to prove again.
+
+### What counts as passing
+
+After the chaos, the test heals the network and waits until the cluster is back to normal: every broker up and following the same leaders, each partition back with its first-choice broker, every copy caught up, and no producer holding unsent lines. Once that holds for 3 checks in a row, it checks two promises:
+
+- **Nothing acknowledged was lost.** Each leader has committed at least as many lines as its producer was told are stored.
+- **The archive is exact.** The archive files hold every committed line exactly once and in order.
+
+If the cluster isn't back to normal within 5 minutes, the test fails and says what is still wrong.
+
+[![A crash and rejoin chaos test: the steps on the left, and how far behind each copy of each partition was](images/chaos_test.png)](images/chaos_test.png)
+
+*Figure 3. One crash and rejoin chaos test. The charts show how many lines behind its leader each copy was.*
+
+This is one run of crash and rejoin. Each chart shows how many lines behind its leader each copy was. Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog: producers keep making 5 lines a second through the chaos, and a broker only has about 3 a second to spare for clearing it.
+
+### Automated tests
+
+The project also has 279 automated tests that run with `pytest`. Most check one rule at a time, such as the voting rules in `BrokerNode.grant`. The rest start three real brokers, crash them, cut them off and drop and delay their messages while lines are written, then check that every acknowledged line is stored exactly once and all copies agree. One recreates the sequence of two takeovers that used to leave copies of a committed line with different epochs, the bug the marker entries fixed.
 
 ## Results
 
+To put numbers on all this, `scripts/measure.py` starts its own cluster and runs two experiments. In the first, it kills the login leader 20 times while the producers send 5 lines a second each, restarts it 10 seconds later, and times what follows. In the second, it runs the cluster for 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, three times each, with the senders sending a new line as soon as the last one is acknowledged.
+
+### How long a takeover takes
+
 ![Time until another broker leads after a leader crash](images/takeover_times.png)
+
+*Figure 4. Time until another broker leads, and until a line is accepted again, over 20 crashes of the login leader.*
+
+Across the 20 crashes, another broker was leading after 1.97 seconds at the median, and all 20 fell between 1.93 and 2.02 seconds. The spread is so small because the wait is set rather than random. Broker 2 is next in line for login, so it waits the 1.5-second timeout plus one 0.5-second stagger before it asks for votes. A line was accepted again about a quarter of a second later, at 2.22 seconds. That gap is the two voting rounds, the new leader taking over the log, and the producer finding out where the new leader is.
+
+### What the crash costs the producers
 
 ![Lines waiting before, during and after a leader crash](images/takeover_backlog.png)
 
+*Figure 5. Lines waiting at the login and search producers during the crash with the median takeover.*
+
+This graph follows the crash with the median takeover. While nobody leads login, its lines pile up, about 10 in 2 seconds. They keep piling up after broker 2 takes over, because broker 2 now leads both login and search, which is 10 lines a second for a broker that can store 8. So the search producer starts falling behind too, even though nothing happened to search. The backlog only turns around when broker 1 is back and takes login back, 5.7 seconds after its restart at the median, and both backlogs were gone about 17 seconds after the restart. At the peak 25 login lines and 14 search lines were waiting, and none of them were lost. This is the cost of full replication with one leader per broker from the Architecture section. A takeover keeps every line, but the cluster runs short of capacity until the partition is handed back.
+
+### Throughput when messages are lost
+
 ![Throughput at different levels of message loss](images/throughput_vs_loss.png)
+
+*Figure 6. Throughput as messages between brokers are lost, with and without the capacity limit.*
+
+With the capacity limit on, the cluster handled 23.7 lines a second with no loss, just under its limit of 24, three brokers at 8 lines a second each. At 50% loss it still managed 21.6, about 91% of that. The brokers' own work is the bottleneck here, and retrying lost messages fits into the time a line spends waiting its turn anyway. Without the limit the cluster handled 969 lines a second, and message loss shows up much more. Throughput was unchanged at 10% loss, fell to about 65% at 30% and to 15% at 50%. The senders wait for each acknowledgement before sending the next line, so every line that is slowed down by a lost message holds back the lines behind it.
+
+### Acknowledgement time when messages are lost
 
 ![Acknowledgement latency at different levels of message loss](images/latency_vs_loss.png)
 
+*Figure 7. Acknowledgement time as messages between brokers are lost, without the capacity limit (log scale).*
+
+This graph is for the cluster without the capacity limit, where the network is the only thing that slows a line down. The median stayed at about 6 milliseconds even at 50% loss, and that comes from majority commit. A line only needs one of its two followers to confirm it, so losing the messages to one of them costs nothing. A line is only held up when the exchanges with both followers fail. Then it waits until the leader sends again, either when the next line arrives or at the next 200-millisecond round, whichever comes first. That is why the slowest lines are slower in steps of roughly one round. The 95th percentile was 213 milliseconds at 50% loss, and the 99th was 481. With the capacity limit on, every line also waits its turn in the broker's queue, so the median is about 250 milliseconds and the 99th percentile at 50% loss is about 0.7 seconds.
+
+In none of these runs did leadership change, even at 50% loss. A follower only gives up on its leader after hearing nothing from it for 1.5 seconds, which is unlikely when only half the messages are lost and the leader sends many of them a second.
+
 ## What I Learned
 
-Coming soon.
+The biggest lesson was that a timeout is a guess. A broker can't tell a crashed leader from a slow one, so the takeover has to stay safe when the guess is wrong. Epochs, voting once per epoch and stepping down without a majority all exist for the case where the old leader is still alive.
 
-## What I'd Do Next
+Second, a correct argument can rest on an assumption I hadn't noticed. Majority commit only works if a broker remembers what it confirmed, and my restarted brokers didn't. Re-stamping inherited lines with the new epoch also looked harmless until two takeovers in a row left copies of a committed line different. I understood Raft's rule that a leader only commits entries from its own epoch much better after running into this myself.
 
-Coming soon.
+Third, checking promises found more than checking steps. Checking that every acknowledged line is stored and archived exactly once says nothing about how the cluster gets there, so it catches problems I didn't think to test for.
+
+Last, some bugs only show up over time. After the demo ran for two days, the brokers became so slow that they kept missing heartbeats. A line I had added for the dashboard scanned the whole log, over 200,000 entries, on every state request. The tests never caught it because their logs are short.
 
 ## Try It Yourself
 
-Coming soon.
+The code is on [GitHub](https://github.com/arinaalibayeva/distributed-log-pipeline). You need Python 3.10 or newer, and one command sets everything up and starts the cluster.
+
+```bash
+git clone https://github.com/arinaalibayeva/distributed-log-pipeline.git
+cd distributed-log-pipeline
+./scripts/start_cluster.sh   # Ctrl-C stops everything
+```
+
+The first run creates a virtual environment and installs what it needs. Then the dashboard opens at http://127.0.0.1:8000. Here are a few things to try.
+
+- Kill a leader. Another broker takes over in about 2 seconds and the epoch goes up. Restart the killed broker, and about 5 seconds after it has caught up, it gets its partition back.
+- Cut off a leader. It steps down, and the other two carry on without it. Heal the network and it comes back as a follower.
+- Kill one broker and cut off another. No partition has a majority, so the producers hold on to their lines instead of losing them. Restart and heal, and the lines go through.
+- Run one of the chaos tests and watch it break the cluster and check that it recovers.
+
+To run the automated tests, activate the virtual environment with `source .venv/bin/activate` and run `pytest`. It takes about a minute and a half.
 
 ---
