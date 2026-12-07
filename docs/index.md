@@ -42,7 +42,7 @@ The finished system is a cluster of three brokers, and it does three things.
 
 Every part of the system runs as its own process on one machine, and they talk to each other over HTTP.
 
-- Three producers, one each for a login, search and upload service. Each one generates 5 log lines a second and sends them to the leader of its partition.
+- Three producers, one each for a login, search and upload service. Each one generates 5 log lines a second and sends them to the leader of its partition. Lines it can't send yet wait in a buffer, and it keeps retrying until each one is acknowledged.
 - Three brokers. Each one stores a copy of all three partitions and leads one of them.
 - An alert consumer, which reads committed lines and raises an alert when a service logs 3 errors within 5 seconds.
 - An archive consumer, which writes every committed line to a file on disk, in order.
@@ -60,7 +60,6 @@ A single log line goes through these steps.
 4. The leader acknowledges the line to the producer.
 5. The consumers read the line at their next offset and alert on it or archive it.
 
-
 ## Architecture
 
 The diagram below shows how the producers, brokers and consumers fit together when all three brokers are running normally.
@@ -71,7 +70,7 @@ The diagram below shows how the producers, brokers and consumers fit together wh
 
 This layout only holds while every broker is healthy, because leadership moves to another broker whenever a leader crashes or gets cut off from the others. For that reason the producers and consumers keep no fixed list of who leads each partition. Each one sends its request to the broker it last saw leading, and if that broker has lost the job in the meantime, it answers with the name of the new leader so the client can retry there straight away.
 
-Most of this layout comes from a handful of decisions I made while designing the cluster, and each of them solved one problem while creating a smaller one somewhere else. The table below goes through the five that mattered most, with what each one looks like in my code, why I chose it, and what it costs.
+Five design decisions shaped this layout, and each one solved a problem while creating a smaller one.
 
 | Decision | How it works here | Why | Trade-off |
 |---|---|---|---|
@@ -80,8 +79,6 @@ Most of this layout comes from a handful of decisions I made while designing the
 | A preference order for each partition. | Login goes to broker 1, then 2, then 3. Search goes to 2, then 3, then 1. Upload goes to 3, then 1, then 2. | Each broker leads one partition and is the backup for one other, so the work and the backup duty are both spread evenly. | A broker can store 8 lines a second and each service sends 5. After a takeover, one broker gets 10 a second and falls behind until it hands a partition back. |
 | Rules kept apart from networking. | The logs, epochs and voting rules live in code with no networking at all, and a separate layer handles HTTP. | The rules can be unit-tested without starting servers, and every message between brokers passes through one place where the chaos tests lose or delay it. | An extra layer of code between a broker's state and the network. |
 | Plain HTTP between brokers. | Replication, heartbeats and votes are ordinary web requests. | Everything can be inspected with a browser or curl, which makes debugging easier. | Each message costs more than it would in Kafka's binary protocol, which matters at scale and is invisible at this project's 15 lines a second. |
-
-Two of these trade-offs come back later in the post. The 8-lines-a-second limit is behind the backlog graph in the Results section. The cost of full replication shows up in the chaos tests, which only ever take down one broker at a time, since with two brokers down the cluster has no majority and the safe thing to do is wait. You can watch this happen on the dashboard, where the producers hold on to their lines until a majority is back and then work through the backlog.
 
 ## Replication and Commit
 
@@ -187,14 +184,14 @@ The brokers that vote yes send back the end of their logs, and the new leader ke
 best = max(replies, key=lambda r: (r["last_epoch"], r["length"]), default=None)
 ```
 
-That log has every committed line, but it can also have lines nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced later. So the new leader adds one marker entry in its own epoch:
+That log has every committed line, but it can also have lines nobody had confirmed as committed. A leader only commits lines from its own epoch by counting copies, because a line from an older epoch can sit on a majority and still be replaced later. For example, broker 1 writes line X in epoch 1 and crashes before copying it. Broker 2 leads epoch 2, writes line Y only to itself, and crashes. Broker 1 comes back, leads epoch 3 and copies X to broker 3, so X is now on a majority. If broker 1 crashes again before anything newer is written, broker 2 can win epoch 4 with broker 3's vote. Broker 2's log ends in epoch 2 and broker 3's in epoch 1, so broker 2 keeps its own log, and Y replaces X. This is Figure 8 in the Raft paper. So the new leader adds one marker entry in its own epoch:
 
 ```python
 if partition.commit_index < len(partition) - 1:
     partition.append(marker_line(name, epoch, self.id), epoch)
 ```
 
-Once the marker is committed, so is every line before it, like Raft's no-op entry. My first version re-stamped the inherited lines with the new epoch instead, which left copies of the same committed line with different epochs on different brokers. With the marker, every line keeps the epoch it was written in. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
+Once the marker is committed, so is every line before it, like Raft's no-op entry. In the example, a marker from epoch 3 on brokers 1 and 3 makes their logs newer than broker 2's, so X can no longer be replaced. My first version re-stamped the inherited lines with the new epoch instead, which left copies of the same committed line with different epochs on different brokers. With the marker, every line keeps the epoch it was written in. Consumers and the archive skip markers, and the dashboard shows them as "broker N took over".
 
 ### Handing the partition back
 
@@ -235,7 +232,7 @@ Each chaos test runs about a minute of failures, while brokers lose 15 to 20% of
 - **Crash and rejoin** cuts off the login leader and reconnects it, kills the search leader and restarts it empty, then cuts off another leader while the restarted broker is still catching up.
 - **Shifting partitions** has no crashes. A leader goes deaf, another is cut off while its producer can still reach it, then it can reach only one of the other two, and at the end random brokers are cut off, made deaf or made mute for a few seconds at a time.
 
-Only one broker is ever fully down or cut off at once. A second failure would stop writes, which is the cost of choosing consistency, not something a test needs to prove again.
+Only one broker is ever fully down or cut off at once. With two down there is no majority, so the cluster stops accepting writes and the producers wait, which is the cost of choosing consistency rather than something a test needs to prove again.
 
 ### What counts as passing
 
@@ -250,7 +247,7 @@ If the cluster isn't back to normal within 5 minutes, the test fails and says wh
 
 *Figure 3. One crash and rejoin chaos test. The charts show how many lines behind its leader each copy was.*
 
-This is one run of crash and rejoin. Each chart shows how many lines behind its leader each copy was. Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog: producers keep making 5 lines a second through the chaos, and a broker only has about 3 a second to spare for clearing it.
+Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog: producers keep making 5 lines a second through the chaos, and a broker only has about 3 a second to spare for clearing it (it can store 8, and its own producer already sends 5).
 
 ### Automated tests
 
@@ -258,7 +255,7 @@ The project also has 279 automated tests that run with `pytest`. Most check one 
 
 ## Results
 
-To put numbers on all this, `scripts/measure.py` starts its own cluster and runs two experiments. In the first, it kills the login leader 20 times while the producers send 5 lines a second each, restarts it 10 seconds later, and times what follows. In the second, it runs the cluster for 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, three times each, with the senders sending a new line as soon as the last one is acknowledged.
+To put numbers on all this, `scripts/measure.py` starts its own cluster and runs two experiments. In the first, it kills the login leader 20 times while the producers send 5 lines a second each, restarts it 10 seconds later, and times what follows. In the second, it runs the cluster for 30 seconds at 0%, 10%, 30% and 50% message loss between brokers, three times each, with and without the capacity limit of 8 lines a second per broker. In these runs the senders send a new line as soon as the last one is acknowledged.
 
 ### How long a takeover takes
 
@@ -266,7 +263,7 @@ To put numbers on all this, `scripts/measure.py` starts its own cluster and runs
 
 *Figure 4. Time until another broker leads, and until a line is accepted again, over 20 crashes of the login leader.*
 
-Across the 20 crashes, another broker was leading after 1.97 seconds at the median, and all 20 fell between 1.93 and 2.02 seconds. The spread is so small because the wait is set rather than random. Broker 2 is next in line for login, so it waits the 1.5-second timeout plus one 0.5-second stagger before it asks for votes. A line was accepted again about a quarter of a second later, at 2.22 seconds. That gap is the two voting rounds, the new leader taking over the log, and the producer finding out where the new leader is.
+Across the 20 crashes, another broker was leading after 1.97 seconds at the median, and all 20 fell between 1.93 and 2.02 seconds. The spread is so small because the wait is fixed rather than random: broker 2 always waits 2 seconds, as described in the takeover section. A line was accepted again about a quarter of a second later, at 2.22 seconds. That gap is the two voting rounds, the new leader taking over the log, and the producer finding out where the new leader is.
 
 ### What the crash costs the producers
 
@@ -274,7 +271,7 @@ Across the 20 crashes, another broker was leading after 1.97 seconds at the medi
 
 *Figure 5. Lines waiting at the login and search producers during the crash with the median takeover.*
 
-This graph follows the crash with the median takeover. While nobody leads login, its lines pile up, about 10 in 2 seconds. They keep piling up after broker 2 takes over, because broker 2 now leads both login and search, which is 10 lines a second for a broker that can store 8. So the search producer starts falling behind too, even though nothing happened to search. The backlog only turns around when broker 1 is back and takes login back, 5.7 seconds after its restart at the median, and both backlogs were gone about 17 seconds after the restart. At the peak 25 login lines and 14 search lines were waiting, and none of them were lost. This is the cost of full replication with one leader per broker from the Architecture section. A takeover keeps every line, but the cluster runs short of capacity until the partition is handed back.
+While nobody leads login, its lines pile up, about 10 in 2 seconds. They keep piling up after broker 2 takes over, because broker 2 now leads both login and search, which is 10 lines a second for a broker that can store 8. So the search producer starts falling behind too, even though nothing happened to search. The backlog only turns around when broker 1 is back and takes login back, 5.7 seconds after its restart at the median, and both backlogs were gone about 17 seconds after the restart. At the peak 25 login lines and 14 search lines were waiting, and none of them were lost. A takeover keeps every line, but the cluster runs short of capacity until the partition is handed back, which is the trade-off of the preference order from the Architecture section.
 
 ### Throughput when messages are lost
 
@@ -304,6 +301,13 @@ Third, checking promises found more than checking steps. Checking that every ack
 
 Last, some bugs only show up over time. After the demo ran for two days, the brokers became so slow that they kept missing heartbeats. A line I had added for the dashboard scanned the whole log, over 200,000 entries, on every state request. The tests never caught it because their logs are short.
 
+## Limitations
+
+- **Logs live in memory.** A crashed broker comes back empty and copies what it missed. If two brokers crash before either has caught up, a partition waits for an operator, and if all three stop, every line is gone except the archive files.
+- **Everything runs on one machine.** The brokers are separate processes talking over HTTP on localhost, and network failures are simulated inside the brokers rather than on a real network.
+- **The cluster is fixed at three brokers.** Brokers can't be added or removed while it runs.
+- **Reads aren't fully linearizable.** A leader that was just cut off can serve out-of-date reads for up to 1.5 seconds, as explained in the CAP section.
+
 ## Try It Yourself
 
 The code is on [GitHub](https://github.com/arinaalibayeva/distributed-log-pipeline). You need Python 3.10 or newer, and one command sets everything up and starts the cluster.
@@ -322,5 +326,13 @@ The first run creates a virtual environment and installs what it needs. Then the
 - Run one of the chaos tests and watch it break the cluster and check that it recovers.
 
 To run the automated tests, activate the virtual environment with `source .venv/bin/activate` and run `pytest`. It takes about a minute and a half.
+
+## References
+
+- Diego Ongaro and John Ousterhout. [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf). USENIX ATC, 2014. Log matching, committing entries from earlier terms (Figure 8) and the no-op entry.
+- Diego Ongaro. [Consensus: Bridging Theory and Practice](https://github.com/ongardie/dissertation). PhD thesis, Stanford University, 2014. PreVote and leadership transfer.
+- [Apache Kafka documentation: Replication](https://kafka.apache.org/documentation/#replication). Leaders, followers, unclean leader election and preferred leaders.
+- [KIP-98: Exactly Once Delivery and Transactional Messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging). Kafka's idempotent producer.
+- Eric Brewer. [CAP Twelve Years Later: How the "Rules" Have Changed](https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/). IEEE Computer, 2012.
 
 ---
