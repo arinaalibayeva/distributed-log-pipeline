@@ -52,6 +52,10 @@ Every part of the system runs as its own process on one machine, and they talk t
 
 *Figure 1. The live dashboard. Each cell is one broker's copy of a partition, leaders are framed in blue, and the producers are on the right.*
 
+[![The dashboard while the login leader is killed and restarted: broker 2 takes over login, both producers fall behind, and login is handed back to broker 1](images/takeover.gif)](images/takeover.gif)
+
+*Figure 2. Killing the login leader, at 2× speed. Broker 2 takes over and falls behind, then hands login back once broker 1 has restarted and caught up.*
+
 A single log line goes through these steps.
 
 1. The login producer creates the line and sends it to the login leader.
@@ -66,7 +70,7 @@ The diagram below shows how the producers, brokers and consumers fit together wh
 
 ![Three brokers, each holding a copy of the login, search and upload partitions, with one leader per broker](images/architecture.svg)
 
-*Figure 2. The producers, brokers and consumers. Each broker stores a copy of every partition and leads one of them.*
+*Figure 3. The producers, brokers and consumers. Each broker stores a copy of every partition and leads one of them.*
 
 This layout only holds while every broker is healthy, because leadership moves to another broker whenever a leader crashes or gets cut off from the others. For that reason the producers and consumers keep no fixed list of who leads each partition. Each one sends its request to the broker it last saw leading, and if that broker has lost the job in the meantime, it answers with the name of the new leader so the client can retry there straight away.
 
@@ -245,7 +249,7 @@ If the cluster isn't back to normal within 5 minutes, the test fails and says wh
 
 [![A crash and rejoin chaos test: the steps on the left, and how far behind each copy of each partition was](images/chaos_test.png)](images/chaos_test.png)
 
-*Figure 3. One crash and rejoin chaos test. The charts show how many lines behind its leader each copy was.*
+*Figure 4. One crash and rejoin chaos test. The charts show how many lines behind its leader each copy was.*
 
 Broker 2 was killed at 26 seconds and restarted empty at 34, which is the orange spike in the login and search charts, and it caught up a few seconds later. In my final runs the cluster was back to normal 115 to 156 seconds after the heal, and every run kept every acknowledged line and archived each one exactly once. Most of that time goes on the backlog, because producers keep making 5 lines a second through the chaos and a broker only has about 3 a second to spare for clearing it (it can store 8, and its own producer already sends 5).
 
@@ -264,7 +268,7 @@ I measured the cluster with `scripts/measure.py`, which runs two experiments on 
 
 ![Time until another broker leads after a leader crash](images/takeover_times.png)
 
-*Figure 4. Time until another broker leads, and until a line is accepted again, over 20 crashes of the login leader.*
+*Figure 5. Time until another broker leads, and until a line is accepted again, over 20 crashes of the login leader.*
 
 A new leader took over after 1.97 seconds at the median, and all 20 crashes fell between 1.93 and 2.02 seconds. The times barely vary because the timeout is fixed, so broker 2 always waits about 2 seconds before asking for votes. The producer got its next line accepted about 0.25 seconds later, at 2.22 seconds. That extra time covers the vote, the new leader taking over the log, and the producer finding the new leader.
 
@@ -272,7 +276,7 @@ A new leader took over after 1.97 seconds at the median, and all 20 crashes fell
 
 ![Lines waiting before, during and after a leader crash](images/takeover_backlog.png)
 
-*Figure 5. Lines waiting at the login and search producers during the crash with the median takeover.*
+*Figure 6. Lines waiting at the login and search producers during the crash with the median takeover.*
 
 Every line survived the crash, and the cost shows up as waiting time. While login has no leader, about 10 of its lines pile up. After the takeover, broker 2 leads both login and search, which means 10 lines a second for a broker that can only store 8. So the backlog keeps growing, and search starts falling behind too, even though nothing happened to search. At the peak, 25 login lines and 14 search lines were waiting. Things only improve once broker 1 restarts and gets login back, 5.7 seconds after its restart, and both backlogs were cleared about 17 seconds after the restart.
 
@@ -280,7 +284,7 @@ Every line survived the crash, and the cost shows up as waiting time. While logi
 
 ![Throughput at different levels of message loss](images/throughput_vs_loss.png)
 
-*Figure 6. Throughput as messages between brokers are lost, with and without the capacity limit.*
+*Figure 7. Throughput as messages between brokers are lost, with and without the capacity limit.*
 
 With the capacity limit, message loss barely matters. The cluster handled 23.7 lines a second with no loss, close to its maximum of 24 (three brokers at 8 each), and still 21.6 at 50% loss, about 91%. The brokers' own work is the bottleneck, so a retried message mostly fits into time the line would have spent waiting anyway.
 
@@ -290,7 +294,7 @@ Without the limit, the cluster handled 969 lines a second, and loss matters much
 
 ![Acknowledgement latency at different levels of message loss](images/latency_vs_loss.png)
 
-*Figure 7. Acknowledgement time as messages between brokers are lost, without the capacity limit (log scale).*
+*Figure 8. Acknowledgement time as messages between brokers are lost, without the capacity limit (log scale).*
 
 This graph is without the capacity limit, so the network is the only thing slowing a line down. The median stayed at about 6 milliseconds even at 50% loss, thanks to majority commit. A line only needs one of its two followers to confirm it, so losing messages to one follower costs nothing. A line is only delayed when the messages to both followers fail. It then waits for the leader's next attempt, which comes with the next new line or at the next 200-millisecond round. That is what pushes the slowest lines up, to 213 milliseconds at the 95th percentile and 481 at the 99th, at 50% loss.
 
